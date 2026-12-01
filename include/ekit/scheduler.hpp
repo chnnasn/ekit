@@ -2,21 +2,27 @@
 // ekit - scheduler.hpp
 //
 // Scheduler runs systems in dependency order. Systems declare Reads/Writes;
-// the scheduler builds a DAG (a writer is ordered before every reader/writer of
-// the same component; two readers of the same component run in parallel) and
-// executes independent systems concurrently on a small thread pool.
+// the scheduler builds a DAG (a writer is ordered before every reader/writer
+// of the same component; two readers of the same component run in parallel)
+// and executes independent systems concurrently on a small thread pool.
 //
 //   ekit::Scheduler scheduler(4); // 4 worker threads (0 == hardware concurrency)
 //   scheduler.AddSystem(MoveSystem{})
 //            .AddSystem(RenderSystem{});
 //   scheduler.Run(world);
+//
+// The dependency graph is resolved once per system-set (AddSystem / Clear
+// invalidate it), not on every Run. Execution is topological task-flow:
+// a system is submitted the moment its last prerequisite finishes, instead of
+// level-by-level barriers, so a single slow system never stalls unrelated
+// independent systems in the next level.
 
 #include "world.hpp"
 #include "system.hpp"
 #include "parallel.hpp"
 
+#include <atomic>
 #include <condition_variable>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -45,6 +51,7 @@ public:
                       "ekit: Scheduler::AddSystem requires a system object with an Execute(World&) method.");
         systems_.push_back(std::make_unique<detail::SystemWrapper<std::decay_t<T>>>(
             std::forward<T>(system)));
+        graph_dirty_ = true;
         return *this;
     }
 
@@ -67,6 +74,7 @@ public:
 
     void Clear() {
         systems_.clear();
+        graph_dirty_ = true;
     }
 
     // Builds the dependency graph and executes all systems. Independent
@@ -84,6 +92,17 @@ private:
     struct SystemDeps {
         std::vector<ComponentTypeId> reads;
         std::vector<ComponentTypeId> writes;
+    };
+
+    // Resolved dependency graph, cached until the system set changes.
+    struct ExecGraph {
+        std::size_t n = 0;
+        // dependents[i]: systems that must run after i (one entry per edge).
+        std::vector<std::vector<std::size_t>> dependents;
+        // Static indegree of every system (edges into it).
+        std::vector<std::size_t> indegree;
+        // Systems with no prerequisites, in registration order.
+        std::vector<std::size_t> start;
     };
 
     static bool Overlaps(const std::vector<ComponentTypeId>& a,
@@ -129,11 +148,18 @@ private:
         return processed == n;
     }
 
-    void RunImpl(World& world, bool parallel) {
-        const std::size_t n = systems_.size();
-        if (n == 0) {
-            return;
+    // Resolves Reads/Writes, builds and caches the graph. Throws (and leaves
+    // the cache dirty, so the failure is reported on every Run) when the
+    // declarations contain a genuine cycle or reference unregistered
+    // components.
+    const ExecGraph& BuildGraph(World& world) {
+        if (!graph_dirty_) {
+            return *graph_;
         }
+
+        const std::size_t n = systems_.size();
+        ExecGraph graph;
+        graph.n = n;
 
         // Resolve declared dependencies to runtime component ids.
         std::vector<SystemDeps> deps(n);
@@ -182,71 +208,112 @@ private:
             }
         }
 
-        // Kahn's algorithm: topological levels (longest-path).
-        std::vector<std::size_t> indegree(n, 0);
-        std::vector<std::vector<std::size_t>> dependents(n);
+        graph.dependents.assign(n, {});
+        graph.indegree.assign(n, 0);
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t j = 0; j < n; ++j) {
                 if (depends[i][j]) {
-                    ++indegree[j];
-                    dependents[i].push_back(j);
+                    graph.dependents[i].push_back(j);
+                    ++graph.indegree[j];
                 }
             }
         }
-
-        std::queue<std::size_t> ready;
         for (std::size_t i = 0; i < n; ++i) {
-            if (indegree[i] == 0) {
+            if (graph.indegree[i] == 0) {
+                graph.start.push_back(i);
+            }
+        }
+
+        graph_ = std::make_unique<ExecGraph>(std::move(graph));
+        graph_dirty_ = false;
+        return *graph_;
+    }
+
+    void RunImpl(World& world, bool parallel) {
+        if (systems_.empty()) {
+            return;
+        }
+        const ExecGraph& graph = BuildGraph(world);
+        const std::size_t n = systems_.size();
+
+        if (!parallel || thread_count_ <= 1 || n <= 1) {
+            // Kahn's algorithm in queue order: a valid topological sequence.
+            std::vector<std::size_t> indegree = graph.indegree;
+            std::queue<std::size_t> ready;
+            for (std::size_t i : graph.start) {
                 ready.push(i);
             }
-        }
-
-        std::vector<std::size_t> level(n, 0);
-        std::size_t processed = 0;
-        while (!ready.empty()) {
-            const std::size_t i = ready.front();
-            ready.pop();
-            ++processed;
-            for (std::size_t j : dependents[i]) {
-                level[j] = std::max(level[j], level[i] + 1);
-                if (--indegree[j] == 0) {
-                    ready.push(j);
+            std::size_t processed = 0;
+            while (!ready.empty()) {
+                const std::size_t i = ready.front();
+                ready.pop();
+                systems_[i]->Execute(world);
+                ++processed;
+                for (std::size_t j : graph.dependents[i]) {
+                    if (--indegree[j] == 0) {
+                        ready.push(j);
+                    }
                 }
             }
+            (void)processed;
+            return;
         }
 
-        if (processed != n) {
-            throw EkitException(
-                "ekit: Scheduler detected a genuine dependency conflict: the "
-                "Reads/Writes declarations form a cycle. Review the declarations "
-                "of your systems.");
-        }
+        EnsurePool();
 
-        std::size_t max_level = 0;
-        for (std::size_t l : level) {
-            max_level = std::max(max_level, l);
-        }
-        std::vector<std::vector<std::size_t>> buckets(max_level + 1);
+        // Topological task-flow: every system is submitted the moment its
+        // last prerequisite finishes. No per-level barriers: independent
+        // systems keep the pool busy even when an unrelated level-mate is
+        // slow. Systems already in flight are never skipped when a sibling
+        // throws; the first exception is rethrown once the run drains.
+        auto indegree = std::make_unique<std::atomic<std::size_t>[]>(n);
         for (std::size_t i = 0; i < n; ++i) {
-            buckets[level[i]].push_back(i);
+            indegree[i].store(graph.indegree[i], std::memory_order_relaxed);
         }
+        std::atomic<std::size_t> remaining{n};
+        std::mutex done_mutex;
+        std::condition_variable done_cv;
+        std::mutex error_mutex;
+        std::exception_ptr first_error;
 
-        // Execute level by level; systems in the same level are independent.
-        for (const auto& bucket : buckets) {
-            if (!parallel || bucket.size() <= 1 || thread_count_ <= 1) {
-                for (std::size_t i : bucket) {
+        std::function<void(std::size_t)> launch = [&](std::size_t i) {
+            pool_->Submit([&, i] {
+                std::exception_ptr error;
+                try {
                     systems_[i]->Execute(world);
+                } catch (...) {
+                    error = std::current_exception();
                 }
-            } else {
-                EnsurePool();
-                for (std::size_t i : bucket) {
-                    pool_->Submit([this, &world, i] { systems_[i]->Execute(world); });
+                if (error) {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!first_error) {
+                        first_error = error;
+                    }
                 }
-                pool_->WaitAll();
-                if (std::exception_ptr error = pool_->TakeError()) {
-                    std::rethrow_exception(error);
+                // A dependent becomes runnable exactly once (its indegree
+                // hits zero on its last prerequisite's completion).
+                for (std::size_t j : graph.dependents[i]) {
+                    if (indegree[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                        launch(j);
+                    }
                 }
-            }
+                // Notify under the wait mutex so the predicate cannot be
+                // missed between check and sleep.
+                if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    std::lock_guard<std::mutex> lock(done_mutex);
+                    done_cv.notify_all();
+                }
+            });
+        };
+
+        for (std::size_t i : graph.start) {
+            launch(i);
+        }
+        std::unique_lock<std::mutex> lock(done_mutex);
+        done_cv.wait(lock, [&] { return remaining.load(std::memory_order_acquire) == 0; });
+
+        if (first_error) {
+            std::rethrow_exception(first_error);
         }
     }
 
@@ -258,8 +325,9 @@ private:
 
     std::vector<std::unique_ptr<ISystem>> systems_;
     std::unique_ptr<ThreadPool> pool_;
+    std::unique_ptr<ExecGraph> graph_;
+    bool graph_dirty_ = true;
     std::size_t thread_count_;
 };
 
 } // namespace ekit
-
