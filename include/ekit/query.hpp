@@ -81,8 +81,13 @@ struct ResolveIdsInto<WorldT, TypeList<Ts...>> {
     // plan cache is already warm.
     template<std::size_t N>
     static void Into(WorldT* world, std::array<ComponentTypeId, N>& out) {
-        std::size_t i = 0;
-        ((out[i++] = world->template GetComponentTypeId<Ts>()), ...);
+        if constexpr (sizeof...(Ts) > 0) {
+            std::size_t i = 0;
+            ((out[i++] = world->template GetComponentTypeId<Ts>()), ...);
+        } else {
+            (void)world;
+            (void)out;
+        }
     }
 };
 
@@ -453,6 +458,22 @@ private:
         required_.Bind(world_, *cache_);
         optional_.Bind(world_, *cache_);
         excluded_.Bind(world_, *cache_);
+        // Canonicalize dense filter signatures so Query<A, B> and Query<B, A>
+        // share the same cached plan in World::QueryCache.
+        if constexpr (kReq > 1) {
+            if (req_dense > 1) {
+                std::sort(dense_req.begin(), dense_req.begin() + req_dense);
+                req_dense = static_cast<std::size_t>(
+                    std::unique(dense_req.begin(), dense_req.begin() + req_dense) - dense_req.begin());
+            }
+        }
+        if constexpr (kExc > 1) {
+            if (exc_dense > 1) {
+                std::sort(dense_exc.begin(), dense_exc.begin() + exc_dense);
+                exc_dense = static_cast<std::size_t>(
+                    std::unique(dense_exc.begin(), dense_exc.begin() + exc_dense) - dense_exc.begin());
+            }
+        }
         matches_ = &cache_->Matches(
             std::span<const ComponentTypeId>(dense_req.data(), req_dense),
             std::span<const ComponentTypeId>(dense_exc.data(), exc_dense),
