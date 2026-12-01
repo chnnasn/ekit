@@ -4,8 +4,10 @@
 #include "test_framework.hpp"
 
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 // ---------------------------------------------------------------------------
@@ -1338,6 +1340,356 @@ TEST(world_shortcut_foreach_parallel) {
         same_batch = same_batch && (a.x == b.x) && (a.y == b.y);
     }
     CHECK(same_batch);
+}
+
+
+// ---------------------------------------------------------------------------
+// Regression tests for the bug/perf overhaul (2024-12)
+// ---------------------------------------------------------------------------
+
+// GetName must check liveness AND generation: a stale handle to a destroyed
+// entity must never alias the name of the entity that recycled its slot.
+TEST(regression_getname_stale_handle_after_recycle) {
+    ekit::World world;
+    ekit::Entity a = world.Create("player");
+    const ekit::Entity stale = a;
+    world.Destroy(a);
+
+    // Recycle the slot and name the new entity: same index, new generation.
+    ekit::Entity b = world.Create();
+    CHECK_EQ(b.GetIndex(), stale.GetIndex());
+    world.SetName(b, "npc");
+
+    CHECK(world.GetName(b) == "npc");
+    CHECK(world.GetName(stale).empty()); // stale handle must not read "npc"
+    CHECK(world.GetName(ekit::Entity::Null).empty());
+}
+
+// EventSubscription holds the World weakly: unsubscribing after the World was
+// destroyed is a no-op (no use-after-free), and the handle reports invalid.
+TEST(regression_event_subscription_outlives_world) {
+    ekit::EventSubscription sub;
+    {
+        ekit::World world;
+        world.RegisterComponent<Position>();
+        int hits = 0;
+        sub = world.Subscribe<HitEvent>([&](const HitEvent&) { ++hits; });
+        CHECK(sub.IsValid());
+        world.Emit<HitEvent>(1, world.Create());
+        CHECK_EQ(hits, 1);
+    } // World destroyed here.
+    CHECK(!sub.IsValid());
+    sub.Unsubscribe(); // must be a safe no-op, not a crash.
+    CHECK(!sub.IsValid());
+}
+
+// Unsubscribed slots are recycled (with a generation bump), so long-lived
+// worlds with heavy subscribe/unsubscribe churn do not grow slot vectors
+// monotonically, and old generation handles never cancel a newer handler.
+TEST(regression_event_slot_reuse_and_generation) {
+    ekit::World world;
+    int active_hits = 0;
+
+    for (int round = 0; round < 1000; ++round) {
+        ekit::EventSubscription sub = world.Subscribe<RespawnEvent>(
+            [&](const RespawnEvent&) { ++active_hits; });
+        sub.Unsubscribe();
+        sub.Unsubscribe(); // double unsubscribe must stay a no-op
+    }
+    world.Subscribe<RespawnEvent>([&](const RespawnEvent&) { ++active_hits; });
+
+    ekit::EventSubscription stale = world.Subscribe<RespawnEvent>(
+        [](const RespawnEvent&) { CHECK(false && "stale handler must never run"); });
+    stale.Unsubscribe();
+
+    world.Emit<RespawnEvent>();
+    CHECK_EQ(active_hits, 1);
+
+    // A handle that unsubscribes must not cancel a handler that later reused
+    // its slot (generation mismatch => no-op).
+    ekit::EventSubscription first = world.Subscribe<RespawnEvent>(
+        [&](const RespawnEvent&) { ++active_hits; });
+    first.Unsubscribe();
+    ekit::EventSubscription second = world.Subscribe<RespawnEvent>(
+        [&](const RespawnEvent&) { ++active_hits; });
+    first.Unsubscribe(); // stale: must NOT unsubscribe `second`
+    world.Emit<RespawnEvent>();
+    CHECK_EQ(active_hits, 3);
+}
+
+// Over-aligned components (alignas(32)/alignas(64), explicit SIMD types) must
+// be storable in dense archetype columns with their real alignment.
+struct alignas(32) SimdPosition {
+    float v[8] = {};
+    EKIT_COMPONENT(SimdPosition);
+};
+static_assert(alignof(SimdPosition) == 32, "test precondition");
+
+TEST(regression_overaligned_dense_component) {
+    ekit::World world;
+    world.RegisterComponent<SimdPosition>();
+    world.RegisterComponent<Position>();
+
+    for (int i = 0; i < 64; ++i) {
+        ekit::Entity e = world.Create();
+        SimdPosition p;
+        p.v[0] = float(i);
+        world.Add<SimdPosition>(e, p);
+        world.Add<Position>(e, float(i), 0.f);
+    }
+
+    bool aligned = true;
+    float sum = 0.f;
+    world.Query<SimdPosition, Position>().ForEach(
+        [&](SimdPosition& p, Position&) {
+            aligned = aligned && (reinterpret_cast<std::uintptr_t>(&p) % 32 == 0);
+            sum += p.v[0];
+        });
+    CHECK(aligned);
+    CHECK_EQ(sum, 2016.f); // 0 + 1 + ... + 63
+
+    // Batch pointers must be aligned too (the whole point of SoA batches).
+    bool batch_aligned = true;
+    world.ForEachBatch<SimdPosition>(
+        [&](SimdPosition* p, std::size_t n) {
+            batch_aligned = batch_aligned && (reinterpret_cast<std::uintptr_t>(p) % 32 == 0);
+            for (std::size_t i = 0; i < n; ++i) p->v[0] += 1.f;
+        });
+    CHECK(batch_aligned);
+    CHECK_EQ(world.Count<SimdPosition>(), 64u);
+}
+
+// The archetype migration edge cache must produce the same results as the
+// uncached path: repeated add/remove cycles across many signature combos.
+TEST(regression_archetype_migration_edge_cache) {
+    ekit::World world;
+    world.RegisterComponents<Position, Velocity, Health, Tag>();
+
+    std::vector<ekit::Entity> entities;
+    for (int i = 0; i < 40; ++i) {
+        ekit::Entity e = world.Create();
+        world.Add<Position>(e, float(i), 0.f);
+        entities.push_back(e);
+    }
+    // Repeated add/remove cycles hit the memoized transition edges.
+    for (int round = 0; round < 3; ++round) {
+        for (auto e : entities) {
+            if (round % 2 == 0) {
+                world.Add<Velocity>(e, 1.f, 1.f);
+                world.Add<Health>(e, 100);
+            }
+            if (round % 3 == 0) {
+                world.Add<Tag>(e);
+            } else {
+                world.Remove<Tag>(e);
+            }
+            CHECK_EQ(world.Get<Position>(e).x, float(e.GetIndex() - 1));
+        }
+        for (auto e : entities) {
+            world.Remove<Velocity>(e);
+            world.Remove<Health>(e);
+        }
+        CHECK_EQ(world.Query<Velocity>().Count(), 0u);
+        CHECK_EQ(world.Query<Health>().Count(), 0u);
+        CHECK_EQ(world.Query<Position>().Count(), 40u);
+    }
+}
+
+// Destroy must only pay for the sparse components the entity actually has,
+// and must clean exactly those (tracked by the per-entity bitmask).
+template<int N>
+struct IndexedSparse {
+    float value = 0.f;
+    EKIT_COMPONENT(IndexedSparse);
+};
+
+TEST(regression_destroy_with_many_sparse_components) {
+    ekit::World world;
+    [&]<int... Is>(std::integer_sequence<int, Is...>) {
+        (world.RegisterSparseComponent<IndexedSparse<Is>>(), ...);
+    }(std::make_integer_sequence<int, 96>{});
+
+    world.RegisterComponent<Position>();
+
+    std::vector<ekit::Entity> entities;
+    for (int i = 0; i < 50; ++i) {
+        ekit::Entity e = world.Create();
+        world.Add<Position>(e, float(i), 0.f);
+        world.Add<IndexedSparse<0>>(e, 1.f);
+        if (i % 2 == 0) {
+            world.Add<IndexedSparse<63>>(e, 2.f);
+        }
+        entities.push_back(e);
+    }
+
+    for (std::size_t i = 0; i < 25; ++i) {
+        world.Destroy(entities[i]);
+    }
+
+    // Survivors keep exactly their own components; destroyed slots are clean.
+    CHECK_EQ(world.GetAliveEntityCount(), 25u);
+    CHECK_EQ(world.Count<IndexedSparse<0>>(), 25u);
+    CHECK_EQ(world.Count<IndexedSparse<63>>(), 12u); // even indices 26..48
+    bool clean = true;
+    world.ForEachEntity([&](ekit::Entity e) {
+        clean = clean && world.Has<IndexedSparse<0>>(e);
+    });
+    CHECK(clean);
+
+    // Recycled slots must not inherit stale sparse components.
+    for (int i = 0; i < 25; ++i) {
+        ekit::Entity e = world.Create();
+        CHECK(!world.Has<IndexedSparse<0>>(e));
+        CHECK(!world.Has<IndexedSparse<63>>(e));
+        CHECK_EQ(world.Count<IndexedSparse<0>>(), 25u);
+    }
+}
+
+// Nested parallelism: a ParallelFor (or ForEachParallel) running inside a task
+// of the same pool must make progress instead of deadlocking, and a waiter
+// must never touch a completed run's state. The outer loop iterates a bounded
+// number of times so the inner parallel scans stay quick.
+TEST(regression_nested_parallel_no_deadlock) {
+    ekit::World world2;
+    world2.RegisterComponents<Position, Velocity>();
+    for (int i = 0; i < 256; ++i) {
+        ekit::Entity e2 = world2.Create();
+        world2.Add<Position>(e2, 2.f, 0.f);
+        world2.Add<Velocity>(e2, 2.f, 0.f);
+    }
+
+    ekit::ThreadPool pool(4);
+    std::atomic<int> nested_runs{0};
+    ekit::detail::ParallelFor(pool, std::size_t{256}, [&](std::size_t, std::size_t) {
+        world2.Query<Position, Velocity>().ForEachParallel(pool, [&](Position&, Velocity&) {
+            nested_runs.fetch_add(1, std::memory_order_relaxed);
+        });
+    });
+    // 4 chunks in the outer loop, each running a full 256-entity inner scan.
+    CHECK_EQ(nested_runs.load(), 4 * 256);
+
+    // The pool must still be fully functional afterwards.
+    std::atomic<int> after_runs{0};
+    ekit::detail::ParallelFor(pool, std::size_t{512}, [&](std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) {
+            (void)i;
+            after_runs.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    CHECK_EQ(after_runs.load(), 512);
+}
+
+// The scheduler dependency graph is cached between runs (rebuilt only when
+// systems change); execution must still run every system every time.
+TEST(regression_scheduler_graph_cache) {
+    ekit::World world;
+    world.RegisterComponents<Position, Velocity>();
+    for (int i = 0; i < 8; ++i) {
+        ekit::Entity e = world.Create();
+        world.Add<Position>(e, 0.f, 0.f);
+        world.Add<Velocity>(e, 1.f, 0.f);
+    }
+
+    std::atomic<int> move_runs{0};
+    struct CountingMove {
+        std::atomic<int>* runs;
+        using Reads = ekit::TypeList<Position, Velocity>;
+        using Writes = ekit::TypeList<Position>;
+        void Execute(ekit::World& w) {
+            runs->fetch_add(1);
+            w.Query<Position, Velocity>().ForEach([](Position& p, Velocity& v) { p.x += v.vx; });
+        }
+    };
+
+    ekit::Scheduler scheduler(2);
+    scheduler.AddSystem(CountingMove{&move_runs});
+    scheduler.Run(world);
+    scheduler.Run(world);
+    scheduler.Run(world);
+    CHECK_EQ(move_runs.load(), 3);
+
+    float sum = 0.f;
+    world.Query<Position>().ForEach([&](const Position& p) { sum += p.x; });
+    CHECK_EQ(sum, 8 * 3.f);
+
+    // Adding a system invalidates the cached graph and keeps ordering right.
+    std::atomic<int> gravity_runs{0};
+    struct CountingGravity {
+        std::atomic<int>* runs;
+        using Writes = ekit::TypeList<Velocity>;
+        void Execute(ekit::World& w) {
+            runs->fetch_add(1);
+            w.Query<Velocity>().ForEach([](Velocity& v) { v.vx = 10.f; });
+        }
+    };
+    scheduler.AddSystem(CountingGravity{&gravity_runs});
+    scheduler.Run(world);
+    CHECK_EQ(move_runs.load(), 4);
+    CHECK_EQ(gravity_runs.load(), 1);
+
+    // Genuine cycles are reported on EVERY run (the failed build must not be
+    // cached as valid).
+    ekit::Scheduler cyclic;
+    cyclic.AddSystem(GenuineCycleA{});
+    cyclic.AddSystem(GenuineCycleB{});
+    CHECK_THROWS_AS(cyclic.Run(world), ekit::EkitException);
+    CHECK_THROWS_AS(cyclic.Run(world), ekit::EkitException);
+}
+
+// Component type ids are process-global and now atomically assigned:
+// independent Worlds registering the same components concurrently must agree.
+TEST(regression_concurrent_component_registration) {
+    std::atomic<int> mismatches{0};
+    auto worker = [&mismatches] {
+        for (int round = 0; round < 50; ++round) {
+            ekit::World world;
+            world.RegisterComponents<Position, Velocity, Health, Tag>();
+            // All worlds must observe consistent ids.
+            if (world.GetComponentTypeId<Position>() == ekit::kInvalidComponentTypeId ||
+                world.GetComponentTypeId<Velocity>() <= world.GetComponentTypeId<Position>()) {
+                mismatches.fetch_add(1);
+            }
+        }
+    };
+    std::thread a(worker);
+    std::thread b(worker);
+    std::thread c(worker);
+    a.join();
+    b.join();
+    c.join();
+    CHECK_EQ(mismatches.load(), 0);
+}
+
+// Temp queries hit the shared per-World plan cache; interleaving structural
+// changes (new archetypes / components) must invalidate it correctly.
+TEST(regression_query_cache_invalidation) {
+    ekit::World world;
+    world.RegisterComponents<Position, Velocity>();
+    for (int i = 0; i < 10; ++i) {
+        ekit::Entity e = world.Create();
+        world.Add<Position>(e, float(i), 0.f);
+    }
+    CHECK_EQ(world.Query<Position>().Count(), 10u);
+
+    // New component type + new archetype signatures between queries.
+    world.RegisterComponent<Health>();
+    for (int i = 0; i < 5; ++i) {
+        ekit::Entity e = world.Create();
+        world.Add<Position>(e, float(i), 0.f);
+        world.Add<Health>(e, 5);
+    }
+    CHECK_EQ(world.Query<Position>().Count(), 15u);
+    CHECK_EQ(world.Query<Position>().Without<Health>().Count(), 10u);
+    CHECK_EQ((world.Query<Position, Health>().Count()), 5u);
+
+    // More archetypes via Velocity on existing entities.
+    for (int i = 0; i < 10; ++i) {
+        ekit::Entity e = world.GetEntity(static_cast<ekit::EntityId>(i + 1));
+        world.Add<Velocity>(e, 1.f, 0.f);
+    }
+    CHECK_EQ((world.Query<Position, Velocity>().Count()), 10u);
+    CHECK_EQ(world.Query<Position>().Without<Velocity>().Count(), 5u);
+    CHECK_EQ(world.Count<Position>(), 15u);
 }
 
 
