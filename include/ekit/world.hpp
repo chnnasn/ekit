@@ -74,7 +74,10 @@ public:
                                                     std::function<void(const void*)> fn) {
         std::vector<HandlerSlot>& slots = sinks_[event_id];
         std::vector<std::size_t>& free = free_slots_[event_id];
-        if (!free.empty()) {
+        // Do not reuse free slots while an Emit is active: reusing a slot at
+        // index < count could overwrite a handler or fire the newly subscribed
+        // handler during the already-running Emit.
+        if (emit_depth_ == 0 && !free.empty()) {
             const std::size_t index = free.back();
             free.pop_back();
             HandlerSlot& slot = slots[index];
@@ -99,9 +102,16 @@ public:
         HandlerSlot& slot = slots[index];
         if (slot.alive && slot.generation == generation) {
             slot.alive = false;
-            // The callable is released when the slot is reused, not here: a
-            // handler may unsubscribe itself while it is still executing.
-            free_slots_[event_id].push_back(index);
+            if (emit_depth_ == 0) {
+                // Destroy the callable outside the slot before recycling it.
+                auto fn = std::move(slot.fn);
+                fn = nullptr;
+                free_slots_[event_id].push_back(index);
+            } else {
+                // Defer callable destruction and slot recycling until the
+                // outermost Emit exits, since this handler may be running.
+                pending_free_.emplace_back(event_id, index);
+            }
         }
     }
 
@@ -120,16 +130,51 @@ public:
         if (it == sinks_.end()) {
             return;
         }
-        for (HandlerSlot& slot : it->second) {
-            if (slot.alive) {
-                slot.fn(data);
+        struct EmitGuard {
+            EventBus* bus;
+            ~EmitGuard() {
+                if (--bus->emit_depth_ == 0) {
+                    bus->FlushPendingFree();
+                }
+            }
+        };
+        ++emit_depth_;
+        EmitGuard guard{this};
+
+        // Keep a reference to the vector (unordered_map references survive
+        // rehash) and iterate by index up to the initial snapshot count so a
+        // callback calling Subscribe cannot invalidate iterators or trigger
+        // newly added handlers within the same Emit.
+        std::vector<HandlerSlot>& slots = it->second;
+        const std::size_t count = slots.size();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (slots[i].alive) {
+                slots[i].fn(data);
             }
         }
     }
 
 private:
+    void FlushPendingFree() {
+        while (!pending_free_.empty()) {
+            auto batch = std::move(pending_free_);
+            pending_free_.clear();
+            for (const auto& [event_id, index] : batch) {
+                auto it = sinks_.find(event_id);
+                if (it == sinks_.end() || index >= it->second.size()) {
+                    continue;
+                }
+                auto fn = std::move(it->second[index].fn);
+                fn = nullptr;
+                free_slots_[event_id].push_back(index);
+            }
+        }
+    }
+
     std::unordered_map<std::size_t, std::vector<HandlerSlot>> sinks_;
     std::unordered_map<std::size_t, std::vector<std::size_t>> free_slots_;
+    std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
+    std::size_t emit_depth_ = 0;
 };
 
 template<typename T, typename = void>
@@ -1097,7 +1142,8 @@ private:
 
     template<typename T>
     void EmitInternal(const T& event) {
-        bus_->Emit(detail::TypeIdOf<T>(), &event);
+        auto bus = bus_;
+        bus->Emit(detail::TypeIdOf<T>(), &event);
     }
 
     std::vector<ComponentInfo> component_infos_{ComponentInfo{}};
