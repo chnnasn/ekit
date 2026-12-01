@@ -101,6 +101,14 @@ inline std::atomic<ComponentTypeId>& NextComponentTypeId() {
     return counter;
 }
 
+// Process-wide unique World instance id counter. Used by caches (e.g.
+// Scheduler) to distinguish independent Worlds even when memory addresses are
+// reused across lifetimes.
+inline std::atomic<std::uint64_t>& NextWorldId() {
+    static std::atomic<std::uint64_t> counter{1};
+    return counter;
+}
+
 template<typename T>
 std::size_t TypeIdOf() {
     static const std::size_t id = NextTypeId().fetch_add(1);

@@ -735,6 +735,7 @@ public:
         return sparse_storages_;
     }
 
+    std::uint64_t WorldId() const noexcept { return world_id_; }
     std::size_t StorageVersion() const { return storage_version_; }
     std::size_t EntityArchetype(EntityId index) const { return entity_archetype_[index]; }
     std::size_t EntityRow(EntityId index) const { return entity_row_[index]; }
@@ -1146,6 +1147,7 @@ private:
         bus->Emit(detail::TypeIdOf<T>(), &event);
     }
 
+    std::uint64_t world_id_ = detail::NextWorldId().fetch_add(1, std::memory_order_relaxed);
     std::vector<ComponentInfo> component_infos_{ComponentInfo{}};
     std::vector<StorageKind> component_kinds_{StorageKind::Dense};
     std::size_t storage_count_ = 0;

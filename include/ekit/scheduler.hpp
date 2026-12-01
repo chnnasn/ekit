@@ -74,6 +74,7 @@ public:
 
     void Clear() {
         systems_.clear();
+        cached_world_id_ = 0;
         graph_dirty_ = true;
     }
 
@@ -153,7 +154,7 @@ private:
     // declarations contain a genuine cycle or reference unregistered
     // components.
     const ExecGraph& BuildGraph(World& world) {
-        if (!graph_dirty_) {
+        if (!graph_dirty_ && cached_world_id_ == world.WorldId()) {
             return *graph_;
         }
 
@@ -225,6 +226,7 @@ private:
         }
 
         graph_ = std::make_unique<ExecGraph>(std::move(graph));
+        cached_world_id_ = world.WorldId();
         graph_dirty_ = false;
         return *graph_;
     }
@@ -270,7 +272,7 @@ private:
         for (std::size_t i = 0; i < n; ++i) {
             indegree[i].store(graph.indegree[i], std::memory_order_relaxed);
         }
-        std::atomic<std::size_t> remaining{n};
+        std::size_t remaining = n;
         std::mutex done_mutex;
         std::condition_variable done_cv;
         std::mutex error_mutex;
@@ -297,11 +299,14 @@ private:
                         launch(j);
                     }
                 }
-                // Notify under the wait mutex so the predicate cannot be
-                // missed between check and sleep.
-                if (remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                // Decrement and notify while holding done_mutex so the waiting
+                // thread cannot observe remaining == 0 and destroy stack-owned
+                // done_mutex / done_cv before notify_all() completes.
+                {
                     std::lock_guard<std::mutex> lock(done_mutex);
-                    done_cv.notify_all();
+                    if (--remaining == 0) {
+                        done_cv.notify_all();
+                    }
                 }
             });
         };
@@ -310,7 +315,7 @@ private:
             launch(i);
         }
         std::unique_lock<std::mutex> lock(done_mutex);
-        done_cv.wait(lock, [&] { return remaining.load(std::memory_order_acquire) == 0; });
+        done_cv.wait(lock, [&] { return remaining == 0; });
 
         if (first_error) {
             std::rethrow_exception(first_error);
@@ -326,6 +331,7 @@ private:
     std::vector<std::unique_ptr<ISystem>> systems_;
     std::unique_ptr<ThreadPool> pool_;
     std::unique_ptr<ExecGraph> graph_;
+    std::uint64_t cached_world_id_ = 0;
     bool graph_dirty_ = true;
     std::size_t thread_count_;
 };
