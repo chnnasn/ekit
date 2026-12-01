@@ -296,6 +296,7 @@ public:
     Entity Create() {
         EntityId index;
         EntityGeneration generation;
+        bool grew = false;
         if (!free_list_.empty()) {
             index = free_list_.back();
             free_list_.pop_back();
@@ -307,6 +308,7 @@ public:
                 alive_.push_back(1);
                 entity_archetype_.push_back(0);
                 entity_row_.push_back(0);
+                grew = true;
             } else {
                 entities_[index] = Entity(index, generation);
                 alive_[index] = 1;
@@ -318,9 +320,12 @@ public:
             alive_.push_back(1);
             entity_archetype_.push_back(0);
             entity_row_.push_back(0);
+            grew = true;
         }
         ++alive_count_;
-        entity_sparse_mask_.resize(entities_.size() * sparse_words_, 0);
+        if (grew && sparse_words_ != 0) {
+            entity_sparse_mask_.resize(entities_.size() * sparse_words_, 0);
+        }
         PlaceInArchetype(index, EmptyArchetypeId());
         return Entity(index, generation);
     }
@@ -629,7 +634,7 @@ public:
         alive_count_ = 0;
         name_to_entity_.clear();
         entity_to_name_.clear();
-        std::fill(entity_sparse_mask_.begin(), entity_sparse_mask_.end(), 0);
+        entity_sparse_mask_.assign(sparse_words_, 0);
     }
 
     // =====================================================================
@@ -972,6 +977,10 @@ private:
             throw EkitException("ekit: component already present on this entity.");
         }
 
+        // Construct before mutating target archetype so a throwing constructor
+        // leaves both archetypes intact.
+        T value{std::forward<Args>(args)...};
+
         // Cached transition edge: skip the signature copy/sort/index lookup.
         const std::size_t to_aid = AddEdge(from, id);
         Archetype& to = *archetypes_[to_aid];
@@ -984,7 +993,6 @@ private:
             std::memcpy(to.columns[to_k].Data() + to_row * from.sizes[k],
                         from.columns[k].Data() + from_row * from.sizes[k], from.sizes[k]);
         }
-        T value{std::forward<Args>(args)...};
         const std::ptrdiff_t new_k = to.ColumnIndex(id);
         to.Write<T>(static_cast<std::size_t>(new_k), to_row, value);
 
