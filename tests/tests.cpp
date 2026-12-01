@@ -1692,6 +1692,211 @@ TEST(regression_query_cache_invalidation) {
     CHECK_EQ(world.Count<Position>(), 15u);
 }
 
+// Subscribing (forcing vector growth & map rehash) and self-unsubscribing +
+// resubscribing inside an Emit callback must never invalidate iterators,
+// destroy a running callable, or fire newly added handlers in the same Emit.
+struct AuxEventA { int v = 0; };
+struct AuxEventB { int v = 0; };
+struct AuxEventC { int v = 0; };
+struct AuxEventD { int v = 0; };
+
+TEST(regression_event_reentrant_subscribe_and_unsubscribe) {
+    ekit::World world;
+
+    auto sentinel = std::make_shared<int>(42);
+    std::weak_ptr<int> weak_sentinel = sentinel;
+    int self_after_value = 0;
+    int new_handler_runs = 0;
+    int tail_handler_runs = 0;
+
+    ekit::EventSubscription self;
+    std::vector<ekit::EventSubscription> added;
+    self = world.Subscribe<RespawnEvent>([&, cap = std::move(sentinel)](const RespawnEvent&) {
+        self.Unsubscribe();
+        // Subscribe enough handlers to force slot vector reallocation and map
+        // rehash while this Emit is still walking the slot vector.
+        for (int i = 0; i < 64; ++i) {
+            added.push_back(world.Subscribe<RespawnEvent>(
+                [&](const RespawnEvent&) { ++new_handler_runs; }));
+        }
+        world.Subscribe<AuxEventA>([](const AuxEventA&) {});
+        world.Subscribe<AuxEventB>([](const AuxEventB&) {});
+        world.Subscribe<AuxEventC>([](const AuxEventC&) {});
+        world.Subscribe<AuxEventD>([](const AuxEventD&) {});
+        // The captured shared_ptr must still be alive until after this
+        // callback returns.
+        self_after_value = *cap;
+    });
+    ekit::EventSubscription tail = world.Subscribe<RespawnEvent>(
+        [&](const RespawnEvent&) { ++tail_handler_runs; });
+
+    world.Emit<RespawnEvent>();
+    CHECK_EQ(self_after_value, 42);
+    CHECK_EQ(tail_handler_runs, 1);
+    CHECK_EQ(new_handler_runs, 0); // newly added handlers must not fire in current Emit
+    CHECK(weak_sentinel.expired()); // deferred cleanup released the unsubscribed callable
+
+    // On the next Emit, all 64 newly subscribed handlers + tail must fire.
+    world.Emit<RespawnEvent>();
+    CHECK_EQ(tail_handler_runs, 2);
+    CHECK_EQ(new_handler_runs, 64);
+    (void)tail;
+}
+
+// Reusing a Scheduler across different Worlds (even when a new World reuses
+// the stack address of a destroyed World) must re-validate component
+// registration instead of skipping GetDependencies via the cached graph.
+struct PassivePositionReader {
+    using Reads = ekit::TypeList<Position>;
+    int* ran = nullptr;
+    void Execute(ekit::World&) {
+        if (ran) {
+            ++(*ran);
+        }
+    }
+};
+
+TEST(regression_scheduler_cross_world_validation) {
+    int runs = 0;
+    ekit::Scheduler scheduler(2);
+    scheduler.AddSystem(PassivePositionReader{&runs});
+
+    {
+        ekit::World world1;
+        world1.RegisterComponent<Position>();
+        scheduler.Run(world1);
+        CHECK_EQ(runs, 1);
+    }
+    // New World without Position registered (likely reuses world1's stack slot).
+    {
+        ekit::World world2;
+        CHECK_THROWS_AS(scheduler.Run(world2), ekit::EkitException);
+        CHECK_EQ(runs, 1);
+
+        world2.RegisterComponent<Position>();
+        scheduler.Run(world2);
+        CHECK_EQ(runs, 2);
+    }
+}
+
+// Stress-test parallel Scheduler completion synchronization across hundreds of
+// short DAG runs to catch stack mutex/cv destruction races.
+TEST(regression_scheduler_parallel_completion_stress) {
+    ekit::World world;
+    world.RegisterComponents<Position, Velocity, Health>();
+
+    std::atomic<int> counter{0};
+    struct S1 {
+        std::atomic<int>* c;
+        using Writes = ekit::TypeList<Position>;
+        void Execute(ekit::World&) { c->fetch_add(1, std::memory_order_relaxed); }
+    };
+    struct S2 {
+        std::atomic<int>* c;
+        using Reads = ekit::TypeList<Position>;
+        using Writes = ekit::TypeList<Velocity>;
+        void Execute(ekit::World&) { c->fetch_add(1, std::memory_order_relaxed); }
+    };
+    struct S3 {
+        std::atomic<int>* c;
+        using Writes = ekit::TypeList<Health>;
+        void Execute(ekit::World&) { c->fetch_add(1, std::memory_order_relaxed); }
+    };
+
+    ekit::Scheduler scheduler(4);
+    scheduler.AddSystem(S1{&counter})
+             .AddSystem(S2{&counter})
+             .AddSystem(S3{&counter});
+
+    constexpr int kRounds = 400;
+    for (int i = 0; i < kRounds; ++i) {
+        scheduler.Run(world);
+    }
+    CHECK_EQ(counter.load(), kRounds * 3);
+}
+
+// Equivalent dense queries with different component orders must share the same
+// canonicalized plan inside World::QueryCache.
+TEST(regression_query_cache_canonical_order) {
+    ekit::World world;
+    world.RegisterComponents<Position, Velocity, Health, Tag>();
+    ekit::Entity e = world.Create();
+    world.Add<Position>(e, 1.f, 2.f);
+    world.Add<Velocity>(e, 3.f, 4.f);
+
+    auto cache = world.AcquireQueryCache();
+    CHECK_EQ((world.Query<Position, Velocity>().Without<Health, Tag>().Count()), 1u);
+    const std::size_t plans_after_first = cache->plans.size();
+    CHECK_EQ(plans_after_first, 1u);
+
+    CHECK_EQ((world.Query<Velocity, Position>().Without<Tag, Health>().Count()), 1u);
+    CHECK_EQ((world.Query<Position>().With<Velocity>().Without<Tag>().Without<Health>().Count()), 1u);
+    CHECK_EQ(cache->plans.size(), plans_after_first);
+}
+
+// ClearAll must reset entity_sparse_mask_ cleanly so subsequent Create/Add/Destroy
+// cycles work properly across multi-word sparse bitmasks.
+TEST(regression_clear_all_resets_sparse_mask) {
+    ekit::World world;
+    [&]<int... Is>(std::integer_sequence<int, Is...>) {
+        (world.RegisterSparseComponent<IndexedSparse<Is>>(), ...);
+    }(std::make_integer_sequence<int, 70>{});
+
+    for (int i = 0; i < 16; ++i) {
+        ekit::Entity e = world.Create();
+        world.Add<IndexedSparse<0>>(e, 1.f);
+        world.Add<IndexedSparse<65>>(e, 2.f);
+    }
+    world.ClearAll();
+    CHECK_EQ(world.GetAliveEntityCount(), 0u);
+    CHECK_EQ(world.Count<IndexedSparse<0>>(), 0u);
+    CHECK_EQ(world.Count<IndexedSparse<65>>(), 0u);
+
+    ekit::Entity fresh = world.Create();
+    CHECK(!world.Has<IndexedSparse<0>>(fresh));
+    CHECK(!world.Has<IndexedSparse<65>>(fresh));
+    world.Add<IndexedSparse<65>>(fresh, 9.f);
+    CHECK_EQ(world.Get<IndexedSparse<65>>(fresh).value, 9.f);
+    world.Destroy(fresh);
+    CHECK_EQ(world.Count<IndexedSparse<65>>(), 0u);
+}
+
+// A throwing constructor during Add<T> on a dense component must leave both
+// source and target archetypes intact (strong exception guarantee).
+struct ThrowingDense {
+    int value = 0;
+    ThrowingDense() = default;
+    explicit ThrowingDense(bool fail) {
+        if (fail) {
+            throw ekit::EkitException("ctor failed");
+        }
+        value = 7;
+    }
+    EKIT_COMPONENT(ThrowingDense);
+};
+static_assert(std::is_trivially_copyable_v<ThrowingDense>, "test precondition");
+
+TEST(regression_add_dense_throwing_ctor_strong_guarantee) {
+    ekit::World world;
+    world.RegisterComponents<Position, ThrowingDense>();
+
+    ekit::Entity e = world.Create();
+    world.Add<Position>(e, 11.f, 22.f);
+
+    CHECK_THROWS_AS(world.Add<ThrowingDense>(e, true), ekit::EkitException);
+    CHECK(world.IsAlive(e));
+    CHECK(world.Has<Position>(e));
+    CHECK(!world.Has<ThrowingDense>(e));
+    CHECK_EQ(world.Get<Position>(e).x, 11.f);
+    CHECK_EQ(world.Get<Position>(e).y, 22.f);
+    CHECK_EQ(world.Count<ThrowingDense>(), 0u);
+
+    // Subsequent valid Add must succeed cleanly.
+    world.Add<ThrowingDense>(e, false);
+    CHECK_EQ(world.Get<ThrowingDense>(e).value, 7);
+    CHECK_EQ(world.Count<ThrowingDense>(), 1u);
+}
+
 
 // ---------------------------------------------------------------------------
 // main
