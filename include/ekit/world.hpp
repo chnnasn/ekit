@@ -31,11 +31,14 @@
 #include <any>
 #include <bit>
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -733,6 +736,111 @@ public:
         return id < component_kinds_.size() && component_kinds_[id] == StorageKind::Sparse;
     }
 
+    // =====================================================================
+    // Shared query plan cache
+    // ---------------------------------------------------------------------
+    // Bindings and archetype matches computed by Query::Prepare are cached
+    // here, keyed by the storage version, so that the common temporary-query
+    // pattern `world.Query<A, B>().ForEach(...)` does not re-allocate and
+    // re-scan every archetype on each call. The cache is shared between all
+    // Query objects; parallel systems may prepare queries concurrently, so
+    // lazy fills are guarded by a shared mutex.
+    // =====================================================================
+
+    struct QueryCache {
+        std::size_t version = 0;
+
+        // [component id][archetype id] -> column index, or -1 when absent.
+        mutable std::vector<std::vector<std::int16_t>> columns;
+
+        // One plan per distinct (dense required, dense excluded) signature:
+        // matches[aid] == true when archetype `aid` satisfies the signature.
+        struct Plan {
+            std::vector<ComponentTypeId> dense_required;
+            std::vector<ComponentTypeId> dense_excluded;
+            std::vector<bool> matches;
+        };
+        // deque: element addresses stay stable while new plans are appended.
+        mutable std::deque<Plan> plans;
+        mutable std::shared_mutex mutex;
+
+        const std::vector<std::int16_t>& ColumnIndices(
+            ComponentTypeId id, const std::vector<std::unique_ptr<Archetype>>& archetypes) const {
+            {
+                std::shared_lock<std::shared_mutex> lock(mutex);
+                if (id < columns.size() && columns[id].size() == archetypes.size()) {
+                    return columns[id];
+                }
+            }
+            std::unique_lock<std::shared_mutex> lock(mutex);
+            if (id < columns.size() && columns[id].size() == archetypes.size()) {
+                return columns[id];
+            }
+            std::vector<std::int16_t> row;
+            row.reserve(archetypes.size());
+            for (const auto& a : archetypes) {
+                row.push_back(static_cast<std::int16_t>(a->ColumnIndex(id)));
+            }
+            columns[id] = std::move(row);
+            return columns[id];
+        }
+
+        const std::vector<bool>& Matches(
+            std::span<const ComponentTypeId> dense_required,
+            std::span<const ComponentTypeId> dense_excluded,
+            const std::vector<std::unique_ptr<Archetype>>& archetypes) const {
+            {
+                std::shared_lock<std::shared_mutex> lock(mutex);
+                if (const std::vector<bool>* found = Find(dense_required, dense_excluded)) {
+                    return *found;
+                }
+            }
+            std::unique_lock<std::shared_mutex> lock(mutex);
+            if (const std::vector<bool>* found = Find(dense_required, dense_excluded)) {
+                return *found;
+            }
+            Plan plan;
+            plan.dense_required.assign(dense_required.begin(), dense_required.end());
+            plan.dense_excluded.assign(dense_excluded.begin(), dense_excluded.end());
+            plan.matches.reserve(archetypes.size());
+            for (const auto& a : archetypes) {
+                plan.matches.push_back(detail::ArchetypeContainsAll(*a, dense_required) &&
+                                       !detail::ArchetypeContainsAny(*a, dense_excluded));
+            }
+            plans.push_back(std::move(plan));
+            return plans.back().matches;
+        }
+
+    private:
+        const std::vector<bool>* Find(std::span<const ComponentTypeId> dense_required,
+                                      std::span<const ComponentTypeId> dense_excluded) const {
+            for (const Plan& plan : plans) {
+                if (plan.dense_required.size() == dense_required.size() &&
+                    plan.dense_excluded.size() == dense_excluded.size() &&
+                    std::equal(plan.dense_required.begin(), plan.dense_required.end(),
+                               dense_required.begin()) &&
+                    std::equal(plan.dense_excluded.begin(), plan.dense_excluded.end(),
+                               dense_excluded.begin())) {
+                    return &plan.matches;
+                }
+            }
+            return nullptr;
+        }
+    };
+
+    // Returns the shared cache for the current storage version, rebuilding it
+    // when archetypes / components changed. The returned pointer keeps the
+    // cache alive; old Query objects simply hold the previous snapshot.
+    std::shared_ptr<const QueryCache> AcquireQueryCache() const {
+        std::lock_guard<std::mutex> lock(query_cache_mutex_);
+        if (!query_cache_ || query_cache_->version != storage_version_) {
+            auto fresh = std::make_shared<QueryCache>();
+            fresh->version = storage_version_;
+            fresh->columns.resize(component_infos_.size());
+            query_cache_ = std::move(fresh);
+        }
+        return query_cache_;
+    }
 
     // Typed access to a sparse component storage (used by queries).
     template<typename T>
@@ -1017,6 +1125,8 @@ private:
     std::unordered_map<EntityId, std::string> entity_to_name_;
 
     std::shared_ptr<detail::EventBus> bus_ = std::make_shared<detail::EventBus>();
+    mutable std::shared_ptr<QueryCache> query_cache_;
+    mutable std::mutex query_cache_mutex_;
 };
 
 inline void EventSubscription::Unsubscribe() {

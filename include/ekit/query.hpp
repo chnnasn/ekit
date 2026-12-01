@@ -29,7 +29,9 @@
 #include "parallel.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
+#include <span>
 #include <tuple>
 #include <vector>
 
@@ -71,15 +73,20 @@ struct AllComponents<TypeList<Ts...>>
     : std::bool_constant<(IsComponent<Ts>::value && ...)> {};
 
 template<typename WorldT, typename List>
-struct ResolveIds;
+struct ResolveIdsInto;
 template<typename WorldT, typename... Ts>
-struct ResolveIds<WorldT, TypeList<Ts...>> {
-    static void Into(WorldT* world, std::vector<ComponentTypeId>& out) {
-        (out.push_back(world->template GetComponentTypeId<Ts>()), ...);
+struct ResolveIdsInto<WorldT, TypeList<Ts...>> {
+    // Resolves the component ids of a TypeList into a fixed-size stack array
+    // so Prepare() performs no heap allocation when the shared world-level
+    // plan cache is already warm.
+    template<std::size_t N>
+    static void Into(WorldT* world, std::array<ComponentTypeId, N>& out) {
+        std::size_t i = 0;
+        ((out[i++] = world->template GetComponentTypeId<Ts>()), ...);
     }
 };
 
-inline bool ArchetypeContainsAll(const Archetype& a, const std::vector<ComponentTypeId>& ids) {
+inline bool ArchetypeContainsAll(const Archetype& a, std::span<const ComponentTypeId> ids) {
     for (ComponentTypeId id : ids) {
         if (a.ColumnIndex(id) < 0) {
             return false;
@@ -88,7 +95,7 @@ inline bool ArchetypeContainsAll(const Archetype& a, const std::vector<Component
     return true;
 }
 
-inline bool ArchetypeContainsAny(const Archetype& a, const std::vector<ComponentTypeId>& ids) {
+inline bool ArchetypeContainsAny(const Archetype& a, std::span<const ComponentTypeId> ids) {
     for (ComponentTypeId id : ids) {
         if (a.ColumnIndex(id) >= 0) {
             return true;
@@ -97,32 +104,24 @@ inline bool ArchetypeContainsAny(const Archetype& a, const std::vector<Component
     return false;
 }
 
-// Splits ids into dense (stored in archetypes) and sparse (stored in sparse sets).
-template<typename WorldT>
-void PartitionIds(WorldT* world, const std::vector<ComponentTypeId>& ids,
-                  std::vector<ComponentTypeId>& dense, std::vector<ComponentTypeId>& sparse) {
-    for (ComponentTypeId id : ids) {
-        (world->IsSparseId(id) ? sparse : dense).push_back(id);
-    }
-}
-
 // Cache stable storage objects and column indices, never relocatable column data.
 template<typename T>
 struct ComponentBinding {
     ComponentStorage<T>* sparse = nullptr;
-    std::vector<std::ptrdiff_t> columns;
+    // Points into the World's shared query cache; the owning Query keeps the
+    // cache snapshot alive for as long as it uses this binding.
+    const std::vector<std::int16_t>* columns = nullptr;
 
     template<typename WorldT>
-    void Bind(WorldT* world) {
+    void Bind(WorldT* world, const typename WorldT::QueryCache& cache) {
         const auto id = world->template GetComponentTypeId<T>();
         sparse = world->IsSparseId(id) ? &world->template GetSparseStorage<T>() : nullptr;
-        columns.clear();
-        for (const auto& a : world->Archetypes()) columns.push_back(a->ColumnIndex(id));
+        columns = &cache.ColumnIndices(id, world->Archetypes());
     }
 
     T* Get(EntityId index, Archetype& a, std::size_t aid, std::size_t row) const {
         if (sparse) return sparse->TryGet(index);
-        const auto col = columns[aid];
+        const auto col = (*columns)[aid];
         return col < 0 ? nullptr : &a.Column<T>(static_cast<std::size_t>(col))[row];
     }
 };
@@ -133,8 +132,8 @@ struct BoundComponents<TypeList<Ts...>> {
     std::tuple<ComponentBinding<Ts>...> bindings;
 
     template<typename WorldT>
-    void Bind(WorldT* world) {
-        std::apply([&](auto&... b) { (b.Bind(world), ...); }, bindings);
+    void Bind(WorldT* world, const typename WorldT::QueryCache& cache) {
+        std::apply([&](auto&... b) { (b.Bind(world, cache), ...); }, bindings);
     }
     auto Get(EntityId index, Archetype& a, std::size_t aid, std::size_t row) const {
         return std::apply([&](const auto&... b) {
@@ -145,7 +144,7 @@ struct BoundComponents<TypeList<Ts...>> {
     auto DenseColumns(Archetype& a, std::size_t aid) const {
         return std::apply([&](const auto&... b) {
             return std::tuple<Ts*...>{
-                (b.columns[aid] < 0 ? nullptr : a.Column<Ts>(static_cast<std::size_t>(b.columns[aid])))...};
+                ((*b.columns)[aid] < 0 ? nullptr : a.Column<Ts>(static_cast<std::size_t>((*b.columns)[aid])))...};
         }, bindings);
     }
 
@@ -314,8 +313,8 @@ public:
         Prepare();
         if (const auto* driver = required_.Smallest()) return driver->Size();
         std::size_t count = 0;
-        for (std::size_t aid = 0; aid < matches_.size(); ++aid)
-            if (matches_[aid]) count += world_->Archetypes()[aid]->RowCount();
+        for (std::size_t aid = 0; aid < matches_->size(); ++aid)
+            if ((*matches_)[aid]) count += world_->Archetypes()[aid]->RowCount();
         return count;
     }
 
@@ -355,14 +354,11 @@ public:
                       "silently drop them. Filter inside the batch callback, or use ForEach / "
                       "ForEachParallel for per-entity filtering.");
         RequireAllDense();
-        std::vector<ComponentTypeId> req_ids, exc_ids;
-        detail::ResolveIds<WorldT, RequiredList>::Into(world_, req_ids);
-        detail::ResolveIds<WorldT, ExcludedList>::Into(world_, exc_ids);
+        Prepare();
 
-        for (const auto& aptr : world_->Archetypes()) {
-            Archetype& a = *aptr;
-            if (!detail::ArchetypeContainsAll(a, req_ids)) continue;
-            if (detail::ArchetypeContainsAny(a, exc_ids)) continue;
+        for (std::size_t aid = 0; aid < matches_->size(); ++aid) {
+            if (!(*matches_)[aid]) continue;
+            Archetype& a = *world_->Archetypes()[aid];
             const std::size_t n = a.RowCount();
             for (std::size_t base = 0; base < n; base += batch_size) {
                 const std::size_t count = (std::min)(batch_size, n - base);
@@ -378,14 +374,11 @@ public:
                       "would silently drop them. Filter inside the batch callback, or use "
                       "ForEachParallel for per-entity filtering.");
         RequireAllDense();
-        std::vector<ComponentTypeId> req_ids, exc_ids;
-        detail::ResolveIds<WorldT, RequiredList>::Into(world_, req_ids);
-        detail::ResolveIds<WorldT, ExcludedList>::Into(world_, exc_ids);
+        Prepare();
 
-        for (const auto& aptr : world_->Archetypes()) {
-            Archetype& a = *aptr;
-            if (!detail::ArchetypeContainsAll(a, req_ids)) continue;
-            if (detail::ArchetypeContainsAny(a, exc_ids)) continue;
+        for (std::size_t aid = 0; aid < matches_->size(); ++aid) {
+            if (!(*matches_)[aid]) continue;
+            Archetype& a = *world_->Archetypes()[aid];
             const std::size_t n = a.RowCount();
             const std::size_t num_batches = (n + batch_size - 1) / batch_size;
             detail::ParallelFor(pool, num_batches, [&](std::size_t b0, std::size_t b1) {
@@ -405,29 +398,65 @@ public:
     }
 
 private:
+    // Binds this query against the World's shared plan cache. When the cache
+    // is already warm for the current storage version (the common case for
+    // temporaries like `world.Query<A, B>().ForEach(...)`), this performs no
+    // heap allocation and no archetype scan: ids are resolved into stack
+    // arrays, and bindings / matches point straight into the shared cache.
     void Prepare() const {
-        if (cache_version_ == world_->StorageVersion()) return;
-        std::vector<ComponentTypeId> req, opt, exc, dense_req, sparse_req, dense_exc, sparse_exc;
-        detail::ResolveIds<WorldT, RequiredList>::Into(world_, req);
-        detail::ResolveIds<WorldT, OptionalList>::Into(world_, opt);
-        detail::ResolveIds<WorldT, ExcludedList>::Into(world_, exc);
-        detail::PartitionIds(world_, req, dense_req, sparse_req);
-        detail::PartitionIds(world_, exc, dense_exc, sparse_exc);
-        has_sparse_ = !sparse_req.empty() || !sparse_exc.empty();
-        all_sparse_ = dense_req.empty() && dense_exc.empty();
-        for (auto id : opt) {
-            has_sparse_ = has_sparse_ || world_->IsSparseId(id);
-            all_sparse_ = all_sparse_ && world_->IsSparseId(id);
+        if (cache_ && cache_->version == world_->StorageVersion()) {
+            return;
         }
-        required_.Bind(world_);
-        optional_.Bind(world_);
-        excluded_.Bind(world_);
-        matches_.clear();
-        for (const auto& a : world_->Archetypes()) {
-            matches_.push_back(detail::ArchetypeContainsAll(*a, dense_req) &&
-                               !detail::ArchetypeContainsAny(*a, dense_exc));
+        cache_ = world_->AcquireQueryCache();
+
+        constexpr std::size_t kReq = detail::TypeListSize<RequiredList>::value;
+        constexpr std::size_t kOpt = detail::TypeListSize<OptionalList>::value;
+        constexpr std::size_t kExc = detail::TypeListSize<ExcludedList>::value;
+        std::array<ComponentTypeId, kReq> req{};
+        std::array<ComponentTypeId, kOpt> opt{};
+        std::array<ComponentTypeId, kExc> exc{};
+        detail::ResolveIdsInto<WorldT, RequiredList>::Into(world_, req);
+        detail::ResolveIdsInto<WorldT, OptionalList>::Into(world_, opt);
+        detail::ResolveIdsInto<WorldT, ExcludedList>::Into(world_, exc);
+
+        std::array<ComponentTypeId, kReq> dense_req{};
+        std::array<ComponentTypeId, kExc> dense_exc{};
+        std::size_t req_dense = 0, exc_dense = 0;
+        bool has_sparse = false;
+        bool all_sparse = true;
+        for (ComponentTypeId id : req) {
+            if (world_->IsSparseId(id)) {
+                has_sparse = true;
+            } else {
+                dense_req[req_dense++] = id;
+                all_sparse = false;
+            }
         }
-        cache_version_ = world_->StorageVersion();
+        for (ComponentTypeId id : exc) {
+            if (world_->IsSparseId(id)) {
+                has_sparse = true;
+            } else {
+                dense_exc[exc_dense++] = id;
+                all_sparse = false;
+            }
+        }
+        for (ComponentTypeId id : opt) {
+            if (world_->IsSparseId(id)) {
+                has_sparse = true;
+            } else {
+                all_sparse = false;
+            }
+        }
+        has_sparse_ = has_sparse;
+        all_sparse_ = all_sparse;
+
+        required_.Bind(world_, *cache_);
+        optional_.Bind(world_, *cache_);
+        excluded_.Bind(world_, *cache_);
+        matches_ = &cache_->Matches(
+            std::span<const ComponentTypeId>(dense_req.data(), req_dense),
+            std::span<const ComponentTypeId>(dense_exc.data(), exc_dense),
+            world_->Archetypes());
     }
 
     template<typename Required, typename Optional, typename Visitor>
@@ -453,8 +482,8 @@ private:
         };
         if (!has_sparse_) {
             // Dense membership is already known from the archetype signature.
-            for (std::size_t aid = 0; aid < matches_.size(); ++aid) {
-                if (!matches_[aid]) continue;
+            for (std::size_t aid = 0; aid < matches_->size(); ++aid) {
+                if (!(*matches_)[aid]) continue;
                 auto& a = *world_->Archetypes()[aid];
                 const auto req_bases = required_.DenseColumns(a, aid);
                 const auto opt_bases = optional_.DenseColumns(a, aid);
@@ -483,7 +512,7 @@ private:
             return;
         }
         auto row_visit = [&](EntityId index, std::size_t aid, std::size_t row) {
-            if (!matches_[aid]) return;
+            if (!(*matches_)[aid]) return;
             auto& a = *world_->Archetypes()[aid];
             auto req = required_.Get(index, a, aid, row);
             if (!std::apply([](auto*... p) { return ((p != nullptr) && ...); }, req)) return;
@@ -499,41 +528,42 @@ private:
                 row_visit(index, world_->EntityArchetype(index), world_->EntityRow(index));
             });
         } else {
-            for (std::size_t aid = 0; aid < matches_.size(); ++aid) {
-                if (!matches_[aid]) continue;
+            for (std::size_t aid = 0; aid < matches_->size(); ++aid) {
+                if (!(*matches_)[aid]) continue;
                 auto& a = *world_->Archetypes()[aid];
                 run(a.RowCount(), [&](std::size_t row) { row_visit(a.entities[row], aid, row); });
             }
         }
     }
 
-    mutable std::size_t cache_version_ = (std::numeric_limits<std::size_t>::max)();
+    // Shared plan cache snapshot; keeps the objects pointed to by the
+    // bindings and by matches_ alive as long as this query uses them.
+    mutable std::shared_ptr<const typename WorldT::QueryCache> cache_;
     mutable bool has_sparse_ = false;
     mutable bool all_sparse_ = false;
     mutable detail::BoundComponents<RequiredList> required_;
     mutable detail::BoundComponents<OptionalList> optional_;
     mutable detail::BoundComponents<ExcludedList> excluded_;
-    mutable std::vector<bool> matches_;
+    mutable const std::vector<bool>* matches_ = nullptr;
+
+    template<typename List>
+    bool ListHasSparseId() const {
+        constexpr std::size_t kN = detail::TypeListSize<List>::value;
+        if constexpr (kN != 0) {
+            std::array<ComponentTypeId, kN> ids{};
+            detail::ResolveIdsInto<WorldT, List>::Into(world_, ids);
+            for (ComponentTypeId id : ids) {
+                if (world_->IsSparseId(id)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
 
     void RequireAllDense() const {
-        bool ok = true;
-        auto check = [&](ComponentTypeId id) { if (world_->IsSparseId(id)) ok = false; };
-        {
-            std::vector<ComponentTypeId> ids;
-            detail::ResolveIds<WorldT, RequiredList>::Into(world_, ids);
-            for (auto id : ids) check(id);
-        }
-        {
-            std::vector<ComponentTypeId> ids;
-            detail::ResolveIds<WorldT, OptionalList>::Into(world_, ids);
-            for (auto id : ids) check(id);
-        }
-        {
-            std::vector<ComponentTypeId> ids;
-            detail::ResolveIds<WorldT, ExcludedList>::Into(world_, ids);
-            for (auto id : ids) check(id);
-        }
-        if (!ok) {
+        if (ListHasSparseId<RequiredList>() || ListHasSparseId<OptionalList>() ||
+            ListHasSparseId<ExcludedList>()) {
             throw EkitException(
                 "ekit: ForEachBatch requires every queried component (required, optional "
                 "and excluded) to be dense (archetype SoA). Access sparse components inside "

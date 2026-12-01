@@ -77,6 +77,13 @@ struct IsEmptyList : std::false_type {};
 template<>
 struct IsEmptyList<TypeList<>> : std::true_type {};
 
+// Number of types in a TypeList (compile time).
+template<typename List>
+struct TypeListSize;
+template<typename... Ts>
+struct TypeListSize<TypeList<Ts...>>
+    : std::integral_constant<std::size_t, sizeof...(Ts)> {};
+
 inline constexpr std::size_t kNpos = static_cast<std::size_t>(-1);
 
 // Process-wide, monotonically increasing type id. Used for events and other
