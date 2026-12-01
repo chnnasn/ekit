@@ -27,12 +27,15 @@
 #include "component.hpp"
 #include "query.hpp"
 
+#include <algorithm>
 #include <any>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -166,6 +169,7 @@ private:
     std::uint32_t generation_ = 0;
 };
 
+
 // ---------------------------------------------------------------------------
 // World
 // ---------------------------------------------------------------------------
@@ -268,6 +272,7 @@ public:
             entity_row_.push_back(0);
         }
         ++alive_count_;
+        entity_sparse_mask_.resize(entities_.size() * sparse_words_, 0);
         PlaceInArchetype(index, EmptyArchetypeId());
         return Entity(index, generation);
     }
@@ -290,9 +295,21 @@ public:
         }
 
         EraseFromArchetype(entity_archetype_[index], entity_row_[index]);
-        for (auto& storage : sparse_storages_) {
-            if (storage) {
-                storage->TryRemove(index);
+        // Only visit the sparse storages this entity actually has (tracked in
+        // a per-entity bitmask) instead of every registered sparse storage.
+        if (sparse_words_ != 0) {
+            const std::size_t base = static_cast<std::size_t>(index) * sparse_words_;
+            for (std::size_t w = 0; w < sparse_words_; ++w) {
+                std::uint64_t bits = entity_sparse_mask_[base + w];
+                while (bits != 0) {
+                    const unsigned b = std::countr_zero(bits);
+                    bits &= bits - 1;
+                    const auto sid = static_cast<ComponentTypeId>(w * 64 + b);
+                    if (sid < sparse_storages_.size() && sparse_storages_[sid]) {
+                        sparse_storages_[sid]->TryRemove(index);
+                    }
+                }
+                entity_sparse_mask_[base + w] = 0;
             }
         }
 
@@ -379,7 +396,9 @@ public:
         RequireAlive(e);
         const ComponentTypeId id = GetComponentTypeId<T>();
         if (component_kinds_[id] == StorageKind::Sparse) {
-            return SparseStorageAt<T>(id).Emplace(e.GetIndex(), std::forward<Args>(args)...);
+            T& result = SparseStorageAt<T>(id).Emplace(e.GetIndex(), std::forward<Args>(args)...);
+            SetSparseBit(e.GetIndex(), id);
+            return result;
         }
         return AddDense<T>(e, id, std::forward<Args>(args)...);
     }
@@ -399,7 +418,9 @@ public:
                 *existing = T{std::forward<Args>(args)...};
                 return *existing;
             }
-            return storage.Emplace(e.GetIndex(), std::forward<Args>(args)...);
+            T& result = storage.Emplace(e.GetIndex(), std::forward<Args>(args)...);
+            SetSparseBit(e.GetIndex(), id);
+            return result;
         }
         Archetype& a = *archetypes_[entity_archetype_[e.GetIndex()]];
         const std::size_t row = entity_row_[e.GetIndex()];
@@ -495,7 +516,11 @@ public:
         }
         const ComponentTypeId id = GetComponentTypeId<T>();
         if (component_kinds_[id] == StorageKind::Sparse) {
-            return SparseStorageAt<T>(id).TryRemove(e.GetIndex());
+            if (SparseStorageAt<T>(id).TryRemove(e.GetIndex())) {
+                ClearSparseBit(e.GetIndex(), id);
+                return true;
+            }
+            return false;
         }
         return RemoveDense(e, id);
     }
@@ -515,6 +540,14 @@ public:
         const ComponentTypeId id = GetComponentTypeId<T>();
         if (component_kinds_[id] == StorageKind::Sparse) {
             SparseStorageAt<T>(id).Clear();
+            // Clear the membership bit of every entity for this component.
+            if (sparse_words_ != 0) {
+                const std::size_t w = static_cast<std::size_t>(id) / 64;
+                const std::uint64_t bit = std::uint64_t{1} << (id % 64);
+                for (std::size_t i = 0; i < entities_.size(); ++i) {
+                    entity_sparse_mask_[i * sparse_words_ + w] &= ~bit;
+                }
+            }
             return;
         }
         std::vector<EntityId> affected;
@@ -548,6 +581,7 @@ public:
         alive_count_ = 0;
         name_to_entity_.clear();
         entity_to_name_.clear();
+        std::fill(entity_sparse_mask_.begin(), entity_sparse_mask_.end(), 0);
     }
 
     // =====================================================================
@@ -666,6 +700,9 @@ public:
         entity_archetype_.reserve(capacity + 1);
         entity_row_.reserve(capacity + 1);
         free_list_.reserve(capacity);
+        if (sparse_words_ != 0) {
+            entity_sparse_mask_.reserve((capacity + 1) * sparse_words_);
+        }
         archetypes_[EmptyArchetypeId()]->Reserve(capacity);
     }
 
@@ -695,6 +732,7 @@ public:
     bool IsSparseId(ComponentTypeId id) const {
         return id < component_kinds_.size() && component_kinds_[id] == StorageKind::Sparse;
     }
+
 
     // Typed access to a sparse component storage (used by queries).
     template<typename T>
@@ -728,8 +766,6 @@ private:
                       "declaring T, or specialize ekit::IsComponent<T>.");
         static_assert(std::is_default_constructible_v<T>,
                       "ekit: component types must be default constructible.");
-        static_assert(alignof(T) <= alignof(std::max_align_t),
-                      "ekit: over-aligned components are not supported.");
 
         // Atomic compare-and-swap on the global slot: independent Worlds can
         // safely register the same component type concurrently and end up
@@ -766,6 +802,7 @@ private:
             if (!sparse_storages_[id]) {
                 sparse_storages_[id] = std::make_unique<ComponentStorage<T>>();
             }
+            GrowSparseMask(static_cast<std::size_t>(id) / 64 + 1);
         }
         return id;
     }
@@ -781,10 +818,8 @@ private:
             throw EkitException("ekit: component already present on this entity.");
         }
 
-        std::vector<ComponentTypeId> target_types = from.types;
-        target_types.push_back(id);
-        std::sort(target_types.begin(), target_types.end());
-        const std::size_t to_aid = GetOrCreateArchetype(target_types);
+        // Cached transition edge: skip the signature copy/sort/index lookup.
+        const std::size_t to_aid = AddEdge(from, id);
         Archetype& to = *archetypes_[to_aid];
 
         to.PushRow(index);
@@ -792,8 +827,8 @@ private:
         for (std::size_t k = 0; k < from.types.size(); ++k) {
             const ComponentTypeId cid = from.types[k];
             const std::ptrdiff_t to_k = to.ColumnIndex(cid);
-            std::memcpy(to.columns[to_k].data() + to_row * from.sizes[k],
-                        from.columns[k].data() + from_row * from.sizes[k], from.sizes[k]);
+            std::memcpy(to.columns[to_k].Data() + to_row * from.sizes[k],
+                        from.columns[k].Data() + from_row * from.sizes[k], from.sizes[k]);
         }
         T value{std::forward<Args>(args)...};
         const std::ptrdiff_t new_k = to.ColumnIndex(id);
@@ -814,14 +849,7 @@ private:
             return false;
         }
 
-        std::vector<ComponentTypeId> target_types;
-        target_types.reserve(from.types.size());
-        for (ComponentTypeId t : from.types) {
-            if (t != id) {
-                target_types.push_back(t);
-            }
-        }
-        const std::size_t to_aid = GetOrCreateArchetype(target_types);
+        const std::size_t to_aid = RemoveEdge(from, id);
         Archetype& to = *archetypes_[to_aid];
 
         to.PushRow(index);
@@ -831,14 +859,44 @@ private:
                 continue;
             }
             const std::ptrdiff_t to_k = to.ColumnIndex(from.types[k]);
-            std::memcpy(to.columns[to_k].data() + to_row * from.sizes[k],
-                        from.columns[k].data() + from_row * from.sizes[k], from.sizes[k]);
+            std::memcpy(to.columns[to_k].Data() + to_row * from.sizes[k],
+                        from.columns[k].Data() + from_row * from.sizes[k], from.sizes[k]);
         }
 
         EraseFromArchetype(from_aid, from_row);
         entity_archetype_[index] = to_aid;
         entity_row_[index] = to_row;
         return true;
+    }
+
+    // Archetype reached from `from` by adding component `id` (memoized edge).
+    std::size_t AddEdge(Archetype& from, ComponentTypeId id) {
+        if (auto it = from.add_edges.find(id); it != from.add_edges.end()) {
+            return it->second;
+        }
+        std::vector<ComponentTypeId> target_types = from.types;
+        target_types.push_back(id);
+        std::sort(target_types.begin(), target_types.end());
+        const std::size_t to_aid = GetOrCreateArchetype(target_types);
+        from.add_edges.emplace(id, to_aid);
+        return to_aid;
+    }
+
+    // Archetype reached from `from` by removing component `id` (memoized edge).
+    std::size_t RemoveEdge(Archetype& from, ComponentTypeId id) {
+        if (auto it = from.remove_edges.find(id); it != from.remove_edges.end()) {
+            return it->second;
+        }
+        std::vector<ComponentTypeId> target_types;
+        target_types.reserve(from.types.size());
+        for (ComponentTypeId t : from.types) {
+            if (t != id) {
+                target_types.push_back(t);
+            }
+        }
+        const std::size_t to_aid = GetOrCreateArchetype(target_types);
+        from.remove_edges.emplace(id, to_aid);
+        return to_aid;
     }
 
     std::size_t EmptyArchetypeId() {
@@ -857,10 +915,12 @@ private:
         a->types = types;
         a->BuildColumnLookup();
         a->sizes.reserve(types.size());
+        a->aligns.reserve(types.size());
         for (ComponentTypeId id : types) {
             a->sizes.push_back(component_infos_[id].size);
+            a->aligns.push_back(component_infos_[id].align);
+            a->columns.emplace_back(component_infos_[id].align);
         }
-        a->columns.resize(types.size());
         const std::size_t id = archetypes_.size();
         archetypes_.push_back(std::move(a));
         archetype_index_.emplace(types, id);
@@ -891,6 +951,42 @@ private:
         }
     }
 
+    // -----------------------------------------------------------------
+    // Sparse membership bitmask
+    //
+    // One bit per (entity, sparse component id), laid out as
+    // entity_sparse_mask_[entity_index * sparse_words_ + word]. World::Add /
+    // Remove / ClearComponent keep it in sync so World::Destroy only has to
+    // visit the sparse storages the entity actually holds, instead of every
+    // registered sparse storage (the cost of which grows linearly with the
+    // number of registered sparse component types).
+    // -----------------------------------------------------------------
+
+    void GrowSparseMask(std::size_t words) {
+        if (words <= sparse_words_) {
+            return;
+        }
+        const std::size_t count = entities_.size();
+        std::vector<std::uint64_t> fresh(count * words, 0);
+        for (std::size_t i = 0; i < count; ++i) {
+            for (std::size_t w = 0; w < sparse_words_; ++w) {
+                fresh[i * words + w] = entity_sparse_mask_[i * sparse_words_ + w];
+            }
+        }
+        entity_sparse_mask_.swap(fresh);
+        sparse_words_ = words;
+    }
+
+    void SetSparseBit(EntityId index, ComponentTypeId id) {
+        entity_sparse_mask_[static_cast<std::size_t>(index) * sparse_words_ + id / 64] |=
+            std::uint64_t{1} << (id % 64);
+    }
+
+    void ClearSparseBit(EntityId index, ComponentTypeId id) {
+        entity_sparse_mask_[static_cast<std::size_t>(index) * sparse_words_ + id / 64] &=
+            ~(std::uint64_t{1} << (id % 64));
+    }
+
     template<typename T>
     void EmitInternal(const T& event) {
         bus_->Emit(detail::TypeIdOf<T>(), &event);
@@ -905,6 +1001,9 @@ private:
     std::size_t empty_archetype_id_ = detail::kNpos;
     std::map<std::vector<ComponentTypeId>, std::size_t> archetype_index_;
     std::vector<std::unique_ptr<IComponentStorage>> sparse_storages_;
+
+    std::size_t sparse_words_ = 0;
+    std::vector<std::uint64_t> entity_sparse_mask_;
 
     std::vector<Entity> entities_{Entity::Null};
     std::vector<std::uint8_t> alive_{0};

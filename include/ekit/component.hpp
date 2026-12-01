@@ -15,11 +15,14 @@
 #include "entity.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <typeindex>
+#include <unordered_map>
 #include <vector>
 
 namespace ekit {
@@ -113,11 +116,123 @@ struct ComponentInfo {
 // Archetype storage
 // ---------------------------------------------------------------------------
 
+// Growable byte buffer with guaranteed alignment. Archetype columns use it
+// instead of std::vector<std::byte> (whose data is only aligned to
+// alignof(std::max_align_t)) so over-aligned components (alignas(32),
+// alignas(64), explicit SIMD wrapper types) can live in dense SoA columns.
+class AlignedBytes {
+public:
+    AlignedBytes() = default;
+    explicit AlignedBytes(std::size_t align) noexcept
+        : align_((align == 0) ? alignof(std::max_align_t) : align) {}
+
+    ~AlignedBytes() {
+        Release();
+    }
+
+    AlignedBytes(AlignedBytes&& other) noexcept {
+        Swap(other);
+    }
+    AlignedBytes& operator=(AlignedBytes&& other) noexcept {
+        if (this != &other) {
+            Release();
+            Swap(other);
+        }
+        return *this;
+    }
+    AlignedBytes(const AlignedBytes&) = delete;
+    AlignedBytes& operator=(const AlignedBytes&) = delete;
+
+    std::byte* Data() noexcept {
+        return data_;
+    }
+    const std::byte* Data() const noexcept {
+        return data_;
+    }
+    std::size_t Size() const noexcept {
+        return size_;
+    }
+
+    static constexpr std::size_t MaxSize() noexcept {
+        return (std::numeric_limits<std::size_t>::max)();
+    }
+
+    // Grows the buffer with geometric capacity doubling so per-row appends
+    // stay amortized O(1). New bytes are zero-initialized by Resize.
+    void Reserve(std::size_t capacity) {
+        if (capacity <= capacity_) {
+            return;
+        }
+        std::size_t next = (capacity_ == 0) ? capacity : capacity_;
+        while (next < capacity) {
+            const std::size_t doubled = next * 2;
+            if (doubled < next) { // overflow guard
+                next = capacity;
+                break;
+            }
+            next = doubled;
+        }
+        Reallocate(next);
+    }
+
+    void Resize(std::size_t size) {
+        Reserve(size);
+        if (size > size_) {
+            std::memset(data_ + size_, 0, size - size_);
+        }
+        size_ = size;
+    }
+
+    void Shrink(std::size_t bytes) noexcept {
+        size_ -= bytes;
+    }
+
+    void Clear() noexcept {
+        size_ = 0;
+    }
+
+private:
+    void Reallocate(std::size_t capacity) {
+        std::byte* fresh = static_cast<std::byte*>(::operator new(capacity, std::align_val_t(align_)));
+        if (size_ != 0) {
+            std::memcpy(fresh, data_, size_);
+        }
+        // Only swap the buffer: size_ must survive the reallocation, or
+        // Resize would misclassify existing bytes as newly appended.
+        if (data_ != nullptr) {
+            ::operator delete(data_, std::align_val_t(align_));
+        }
+        data_ = fresh;
+        capacity_ = capacity;
+    }
+
+    void Release() noexcept {
+        if (data_ != nullptr) {
+            ::operator delete(data_, std::align_val_t(align_));
+            data_ = nullptr;
+            capacity_ = 0;
+            size_ = 0;
+        }
+    }
+
+    void Swap(AlignedBytes& other) noexcept {
+        std::swap(data_, other.data_);
+        std::swap(size_, other.size_);
+        std::swap(capacity_, other.capacity_);
+        std::swap(align_, other.align_);
+    }
+
+    std::byte* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t capacity_ = 0;
+    std::size_t align_ = alignof(std::max_align_t);
+};
+
 // An archetype holds every entity that shares the exact same component set.
 // Each component type is a contiguous SoA column, and all columns are aligned
 // by row, so a query can hand out raw component pointers for an entire batch
 // at once (ForEachBatch). Components are trivially copyable, so rows are moved
-// with memcpy and columns are plain aligned byte arrays.
+// with memcpy and columns are aligned byte arrays.
 class Archetype {
 public:
     // Sorted component ids (ascending) of this archetype.
@@ -129,11 +244,22 @@ public:
     // Size in bytes of each component type, parallel to `types`.
     std::vector<std::size_t> sizes;
 
+    // Alignment of each column's component type, parallel to `types`.
+    std::vector<std::size_t> aligns;
+
     // Row -> entity index.
     std::vector<EntityId> entities;
 
     // One byte column per component type; column k holds rows * sizes[k] bytes.
-    std::vector<std::vector<std::byte>> columns;
+    std::vector<AlignedBytes> columns;
+
+    // Transition-edge cache (EnTT-style graph edges): add_edges[id] /
+    // remove_edges[id] hold the id of the archetype reached by adding /
+    // removing component `id` from this archetype. Edges never go stale
+    // (archetypes are never destroyed), so entity migrations skip re-sorting
+    // the signature and looking it up in the world's archetype index.
+    std::unordered_map<ComponentTypeId, std::size_t> add_edges;
+    std::unordered_map<ComponentTypeId, std::size_t> remove_edges;
 
     std::size_t RowCount() const {
         return entities.size();
@@ -162,37 +288,37 @@ public:
     // Typed pointer to a component column (aligned SoA array).
     template<typename T>
     T* Column(std::size_t col) {
-        return reinterpret_cast<T*>(columns[col].data());
+        return reinterpret_cast<T*>(columns[col].Data());
     }
 
     template<typename T>
     const T* Column(std::size_t col) const {
-        return reinterpret_cast<const T*>(columns[col].data());
+        return reinterpret_cast<const T*>(columns[col].Data());
     }
 
     // Appends an empty row (component bytes are zero-initialized).
     void PushRow(EntityId entity) {
         entities.push_back(entity);
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            columns[k].resize(columns[k].size() + sizes[k]);
+            columns[k].Resize(columns[k].Size() + sizes[k]);
         }
     }
 
     void Reserve(std::size_t capacity) {
         entities.reserve(capacity);
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            if (capacity > columns[k].max_size() / sizes[k]) {
+            if (sizes[k] != 0 && capacity > AlignedBytes::MaxSize() / sizes[k]) {
                 throw EkitException("ekit: archetype capacity is too large.");
             }
-            columns[k].reserve(capacity * sizes[k]);
+            columns[k].Reserve(capacity * sizes[k]);
         }
     }
 
     // Copies row `from` into row `to` byte-wise. Both rows must exist.
     void CopyRow(std::size_t from, std::size_t to) {
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            std::memcpy(columns[k].data() + to * sizes[k],
-                        columns[k].data() + from * sizes[k], sizes[k]);
+            std::memcpy(columns[k].Data() + to * sizes[k],
+                        columns[k].Data() + from * sizes[k], sizes[k]);
         }
     }
 
@@ -206,20 +332,20 @@ public:
         }
         entities.pop_back();
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            columns[k].resize(columns[k].size() - sizes[k]);
+            columns[k].Shrink(sizes[k]);
         }
     }
 
     // Writes one component value into column `col`, row `row`.
     template<typename T>
     void Write(std::size_t col, std::size_t row, const T& value) {
-        std::memcpy(columns[col].data() + row * sizeof(T), &value, sizeof(T));
+        std::memcpy(columns[col].Data() + row * sizeof(T), &value, sizeof(T));
     }
 
     void Clear() {
         entities.clear();
         for (auto& col : columns) {
-            col.clear();
+            col.Clear();
         }
     }
 };
