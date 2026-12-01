@@ -220,10 +220,10 @@ template<typename F, typename... Reqs, typename... Opts>
 void InvokeBatch(F& f, Archetype& a, std::size_t base, std::size_t count,
                  TypeList<Reqs...>, TypeList<Opts...>) {
     auto req_ptrs = std::tuple<Reqs*...>(
-        a.Column<Reqs>(static_cast<std::size_t>(a.ColumnIndex(ComponentTypeIdOf<Reqs>))) + base...);
+        a.Column<Reqs>(static_cast<std::size_t>(a.ColumnIndex(ComponentTypeIdOf<Reqs>()))) + base...);
     auto opt_ptrs = std::tuple<Opts*...>(
-        (a.ColumnIndex(ComponentTypeIdOf<Opts>) >= 0
-             ? a.Column<Opts>(static_cast<std::size_t>(a.ColumnIndex(ComponentTypeIdOf<Opts>))) + base
+        (a.ColumnIndex(ComponentTypeIdOf<Opts>()) >= 0
+             ? a.Column<Opts>(static_cast<std::size_t>(a.ColumnIndex(ComponentTypeIdOf<Opts>()))) + base
              : nullptr)...);
 
     if constexpr (std::is_invocable_v<F&, EntityId*, Reqs*..., Opts*..., std::size_t>) {
@@ -345,8 +345,15 @@ public:
     }
 
     // Dense-only SoA batch iteration. Throws when a queried component is sparse.
+    // Where(...) predicates are NOT evaluated by batch iteration (a per-entity
+    // filter would defeat the whole SoA batch point), so chaining Where with
+    // ForEachBatch is a compile error instead of a silently dropped filter.
     template<typename F>
     void ForEachBatch(F&& func, std::size_t batch_size = (std::numeric_limits<std::size_t>::max)()) const {
+        static_assert(std::is_same_v<PredicateT, detail::EmptyPredicate>,
+                      "ekit: ForEachBatch does not evaluate Where(...) predicates and would "
+                      "silently drop them. Filter inside the batch callback, or use ForEach / "
+                      "ForEachParallel for per-entity filtering.");
         RequireAllDense();
         std::vector<ComponentTypeId> req_ids, exc_ids;
         detail::ResolveIds<WorldT, RequiredList>::Into(world_, req_ids);
@@ -366,6 +373,10 @@ public:
 
     template<typename F>
     void ForEachBatchParallel(ThreadPool& pool, F&& func, std::size_t batch_size = 256) const {
+        static_assert(std::is_same_v<PredicateT, detail::EmptyPredicate>,
+                      "ekit: ForEachBatchParallel does not evaluate Where(...) predicates and "
+                      "would silently drop them. Filter inside the batch callback, or use "
+                      "ForEachParallel for per-entity filtering.");
         RequireAllDense();
         std::vector<ComponentTypeId> req_ids, exc_ids;
         detail::ResolveIds<WorldT, RequiredList>::Into(world_, req_ids);

@@ -28,6 +28,7 @@
 #include "query.hpp"
 
 #include <any>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
@@ -48,27 +49,83 @@ class World;
 // Event subscriptions
 // ---------------------------------------------------------------------------
 
-class EventSubscription {
-public:
-    EventSubscription() = default;
-    void Unsubscribe();
-    bool IsValid() const {
-        return world_ != nullptr && index_ != detail::kNpos;
-    }
-private:
-    friend class World;
-    EventSubscription(World* world, std::size_t event_id, std::size_t index)
-        : world_(world), event_id_(event_id), index_(index) {}
-    World* world_ = nullptr;
-    std::size_t event_id_ = 0;
-    std::size_t index_ = detail::kNpos;
-};
-
 namespace detail {
+
 struct HandlerSlot {
     std::function<void(const void*)> fn;
-    bool alive = true;
+    std::uint32_t generation = 0; // bumped every time the slot is reused
+    bool alive = false;
 };
+
+// The event bus is owned by the World through a shared_ptr and referenced
+// weakly by every EventSubscription, which removes the dangling-World hazard.
+// Unsubscribed slots are recycled through a per-event free list (generation
+// bumped on reuse) so long-lived worlds with heavy subscribe/unsubscribe churn
+// do not grow their slot vectors monotonically.
+class EventBus {
+public:
+    std::pair<std::size_t, std::uint32_t> Subscribe(std::size_t event_id,
+                                                    std::function<void(const void*)> fn) {
+        std::vector<HandlerSlot>& slots = sinks_[event_id];
+        std::vector<std::size_t>& free = free_slots_[event_id];
+        if (!free.empty()) {
+            const std::size_t index = free.back();
+            free.pop_back();
+            HandlerSlot& slot = slots[index];
+            slot.fn = std::move(fn);
+            slot.alive = true;
+            slot.generation += 1;
+            return {index, slot.generation};
+        }
+        slots.push_back(HandlerSlot{std::move(fn), 0, true});
+        return {slots.size() - 1, 0};
+    }
+
+    void Unsubscribe(std::size_t event_id, std::size_t index, std::uint32_t generation) {
+        auto it = sinks_.find(event_id);
+        if (it == sinks_.end()) {
+            return;
+        }
+        std::vector<HandlerSlot>& slots = it->second;
+        if (index >= slots.size()) {
+            return;
+        }
+        HandlerSlot& slot = slots[index];
+        if (slot.alive && slot.generation == generation) {
+            slot.alive = false;
+            // The callable is released when the slot is reused, not here: a
+            // handler may unsubscribe itself while it is still executing.
+            free_slots_[event_id].push_back(index);
+        }
+    }
+
+    bool IsSubscribed(std::size_t event_id, std::size_t index, std::uint32_t generation) const {
+        auto it = sinks_.find(event_id);
+        if (it == sinks_.end()) {
+            return false;
+        }
+        const std::vector<HandlerSlot>& slots = it->second;
+        return index < slots.size() && slots[index].alive &&
+               slots[index].generation == generation;
+    }
+
+    void Emit(std::size_t event_id, const void* data) {
+        auto it = sinks_.find(event_id);
+        if (it == sinks_.end()) {
+            return;
+        }
+        for (HandlerSlot& slot : it->second) {
+            if (slot.alive) {
+                slot.fn(data);
+            }
+        }
+    }
+
+private:
+    std::unordered_map<std::size_t, std::vector<HandlerSlot>> sinks_;
+    std::unordered_map<std::size_t, std::vector<std::size_t>> free_slots_;
+};
+
 template<typename T, typename = void>
 struct IsSystemLike : std::false_type {};
 template<typename T>
@@ -76,13 +133,44 @@ struct IsSystemLike<T, std::void_t<decltype(std::declval<T&>().Execute(std::decl
     : std::true_type {};
 } // namespace detail
 
+// A subscription handle. It keeps the World's event bus alive via a weak
+// reference, so Unsubscribe() after the World has been destroyed is a safe
+// no-op instead of a use-after-free.
+class EventSubscription {
+public:
+    EventSubscription() = default;
+
+    // Cancels the subscription. Safe to call multiple times and safe to call
+    // after the World was destroyed (becomes a no-op).
+    void Unsubscribe();
+
+    // True while the handler is still subscribed and the World is alive.
+    bool IsValid() const {
+        if (index_ == detail::kNpos) {
+            return false;
+        }
+        if (auto bus = bus_.lock()) {
+            return bus->IsSubscribed(event_id_, index_, generation_);
+        }
+        return false;
+    }
+
+private:
+    friend class World;
+    EventSubscription(std::weak_ptr<detail::EventBus> bus, std::size_t event_id,
+                      std::size_t index, std::uint32_t generation)
+        : bus_(std::move(bus)), event_id_(event_id), index_(index), generation_(generation) {}
+    std::weak_ptr<detail::EventBus> bus_;
+    std::size_t event_id_ = 0;
+    std::size_t index_ = detail::kNpos;
+    std::uint32_t generation_ = 0;
+};
+
 // ---------------------------------------------------------------------------
 // World
 // ---------------------------------------------------------------------------
 
 class World {
-    friend class EventSubscription;
-
 public:
     World() = default;
     World(const World&) = delete;
@@ -116,7 +204,7 @@ public:
     ComponentTypeId GetComponentTypeId() const {
         static_assert(IsComponent<T>::value,
                       "ekit: T is not declared as a component. Add 'EKIT_COMPONENT(T)'.");
-        const auto id = ComponentTypeIdOf<T>;
+        const auto id = ComponentTypeIdOf<T>();
         if (id == kInvalidComponentTypeId || static_cast<std::size_t>(id) >= component_infos_.size() ||
             component_infos_[id].size == 0) {
             throw EkitException("ekit: component '" + std::string(ComponentNameOf<T>()) +
@@ -128,7 +216,7 @@ public:
 
     template<typename T>
     bool IsComponentRegistered() const {
-        const auto id = ComponentTypeIdOf<T>;
+        const auto id = ComponentTypeIdOf<T>();
         return id != kInvalidComponentTypeId && static_cast<std::size_t>(id) < component_infos_.size() &&
                component_infos_[id].size != 0;
     }
@@ -136,7 +224,7 @@ public:
     // Whether T is stored in a sparse set (true) or an archetype (false).
     template<typename T>
     bool IsSparseComponent() const {
-        const auto id = ComponentTypeIdOf<T>;
+        const auto id = ComponentTypeIdOf<T>();
         return id != kInvalidComponentTypeId && static_cast<std::size_t>(id) < component_kinds_.size() &&
                component_kinds_[id] == StorageKind::Sparse;
     }
@@ -261,8 +349,14 @@ public:
         entity_to_name_[index] = key;
     }
 
+    // Name of an entity, or "" when the entity is dead / was never named.
+    // Stale handles to destroyed entities never alias a recycled slot's name:
+    // both liveness and generation are checked.
     const std::string& GetName(Entity e) const {
         static const std::string kEmpty;
+        if (!IsAlive(e)) {
+            return kEmpty;
+        }
         if (auto it = entity_to_name_.find(e.GetIndex()); it != entity_to_name_.end()) {
             return it->second;
         }
@@ -517,11 +611,11 @@ public:
     EventSubscription Subscribe(F&& handler) {
         static_assert(std::is_invocable_v<F&, const T&>,
                       "ekit: event handlers must be callable with (const T&).");
-        auto& slots = EventSlots<T>();
-        slots.push_back(detail::HandlerSlot{
-            [h = std::forward<F>(handler)](const void* data) { h(*static_cast<const T*>(data)); },
-            true});
-        return EventSubscription(this, detail::TypeIdOf<T>(), slots.size() - 1);
+        const std::size_t event_id = detail::TypeIdOf<T>();
+        const auto [index, generation] = bus_->Subscribe(
+            event_id,
+            [h = std::forward<F>(handler)](const void* data) { h(*static_cast<const T*>(data)); });
+        return EventSubscription(bus_, event_id, index, generation);
     }
 
     template<typename T, typename... Args>
@@ -637,9 +731,20 @@ private:
         static_assert(alignof(T) <= alignof(std::max_align_t),
                       "ekit: over-aligned components are not supported.");
 
-        auto& id = ComponentTypeIdOf<T>;
+        // Atomic compare-and-swap on the global slot: independent Worlds can
+        // safely register the same component type concurrently and end up
+        // with the same id.
+        auto& slot = detail::ComponentTypeIdSlot<T>();
+        ComponentTypeId id = slot.load(std::memory_order_acquire);
         if (id == kInvalidComponentTypeId) {
-            id = detail::NextComponentTypeId().fetch_add(1);
+            const ComponentTypeId assigned = detail::NextComponentTypeId().fetch_add(1);
+            ComponentTypeId expected = kInvalidComponentTypeId;
+            if (slot.compare_exchange_strong(expected, assigned, std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+                id = assigned;
+            } else {
+                id = expected; // another thread registered T first
+            }
         }
         if (static_cast<std::size_t>(id) >= component_infos_.size()) {
             component_infos_.resize(static_cast<std::size_t>(id) + 1);
@@ -786,37 +891,9 @@ private:
         }
     }
 
-    void Unsubscribe(std::size_t event_id, std::size_t index) {
-        auto it = event_sinks_.find(event_id);
-        if (it == event_sinks_.end()) {
-            return;
-        }
-        auto& slots = std::any_cast<std::vector<detail::HandlerSlot>&>(it->second);
-        if (index < slots.size()) {
-            slots[index].alive = false;
-        }
-    }
-
-    template<typename T>
-    std::vector<detail::HandlerSlot>& EventSlots() {
-        const std::size_t id = detail::TypeIdOf<T>();
-        auto [it, inserted] = event_sinks_.emplace(id, std::vector<detail::HandlerSlot>{});
-        (void)inserted;
-        return std::any_cast<std::vector<detail::HandlerSlot>&>(it->second);
-    }
-
     template<typename T>
     void EmitInternal(const T& event) {
-        auto it = event_sinks_.find(detail::TypeIdOf<T>());
-        if (it == event_sinks_.end()) {
-            return;
-        }
-        auto& slots = std::any_cast<std::vector<detail::HandlerSlot>&>(it->second);
-        for (std::size_t i = 0; i < slots.size(); ++i) {
-            if (slots[i].alive) {
-                slots[i].fn(&event);
-            }
-        }
+        bus_->Emit(detail::TypeIdOf<T>(), &event);
     }
 
     std::vector<ComponentInfo> component_infos_{ComponentInfo{}};
@@ -840,14 +917,14 @@ private:
     std::unordered_map<std::string, Entity> name_to_entity_;
     std::unordered_map<EntityId, std::string> entity_to_name_;
 
-    std::unordered_map<std::size_t, std::any> event_sinks_;
+    std::shared_ptr<detail::EventBus> bus_ = std::make_shared<detail::EventBus>();
 };
 
 inline void EventSubscription::Unsubscribe() {
-    if (world_) {
-        world_->Unsubscribe(event_id_, index_);
+    if (auto bus = bus_.lock()) {
+        bus->Unsubscribe(event_id_, index_, generation_);
     }
-    world_ = nullptr;
+    bus_.reset();
     index_ = detail::kNpos;
 }
 

@@ -64,9 +64,25 @@ constexpr const char* ComponentNameOf() noexcept {
     return detail::ComponentNameImpl<T>::Get();
 }
 
-// Runtime id assigned by world.RegisterComponent<T>(). 0 == not registered.
+namespace detail {
+
+// Process-global id slot of a component type. Component ids are shared by all
+// worlds so that ComponentTypeIdOf<T>() is globally consistent. Backed by an
+// atomic so independent Worlds can register the same component concurrently.
 template<typename T>
-inline ComponentTypeId ComponentTypeIdOf = kInvalidComponentTypeId;
+std::atomic<ComponentTypeId>& ComponentTypeIdSlot() {
+    static std::atomic<ComponentTypeId> id{kInvalidComponentTypeId};
+    return id;
+}
+
+} // namespace detail
+
+// Runtime id assigned by world.RegisterComponent<T>(). 0 == not registered.
+// Atomic and safe to call from any thread; registration is idempotent.
+template<typename T>
+inline ComponentTypeId ComponentTypeIdOf() noexcept {
+    return detail::ComponentTypeIdSlot<T>().load(std::memory_order_acquire);
+}
 
 // Declares T as an ekit component. Place INSIDE the struct body:
 //
