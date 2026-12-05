@@ -1,0 +1,68 @@
+=== ekit Boids: original scheduler vs data-parallel ===
+world 800x600 | seed 20260810 | 120 timed steps (+20 warmup) | hw threads = 24
+
+boids = 200
+mode      threads   ms/step     speedup    k boids/s determin
+-----     -------   --------    -------    --------- --------
+orig      1         0.1146      1.00       1744.6    -
+orig      24        0.0701      1.64       2854.7    ok
+parallel  1         0.1131      1.01       1769.0    ok
+parallel  2         0.0985      1.16       2029.9    ok
+parallel  3         0.0730      1.57       2738.2    ok
+parallel  4         0.1131      1.01       1768.5    ok
+parallel  24        0.1163      0.99       1719.8    ok
+
+boids = 500
+mode      threads   ms/step     speedup    k boids/s determin
+-----     -------   --------    -------    --------- --------
+orig      1         0.6117      1.00       817.5     -
+orig      24        0.2903      2.11       1722.2    ok
+parallel  1         0.6225      0.98       803.2     ok
+parallel  2         0.3627      1.69       1378.7    ok
+parallel  3         0.2845      2.15       1757.7    ok
+parallel  4         0.2101      2.91       2380.2    ok
+parallel  24        0.6110      1.00       818.3     ok
+
+boids = 1000
+mode      threads   ms/step     speedup    k boids/s determin
+-----     -------   --------    -------    --------- --------
+orig      1         1.9263      1.00       519.1     -
+orig      24        0.8597      2.24       1163.1    ok
+parallel  1         1.9700      0.98       507.6     ok
+parallel  2         1.0901      1.77       917.3     ok
+parallel  3         0.7870      2.45       1270.7    ok
+parallel  4         0.6452      2.99       1549.8    ok
+parallel  24        2.0354      0.95       491.3     ok
+
+boids = 2000
+mode      threads   ms/step     speedup    k boids/s determin
+-----     -------   --------    -------    --------- --------
+orig      1         6.2174      1.00       321.7     -
+orig      24        2.6002      2.39       769.2     ok
+parallel  1         6.2340      1.00       320.8     ok
+parallel  2         3.3853      1.84       590.8     ok
+parallel  3         2.4360      2.55       821.0     ok
+parallel  4         2.0366      3.05       982.1     ok
+parallel  24        1.1592      5.36       1725.3    ok
+
+boids = 5000
+mode      threads   ms/step     speedup    k boids/s determin
+-----     -------   --------    -------    --------- --------
+orig      1         24.5367     1.00       203.8     -
+orig      24        10.2069     2.40       489.9     ok
+parallel  1         24.5977     1.00       203.3     ok
+parallel  2         12.5709     1.95       397.7     ok
+parallel  3         9.0137      2.72       554.7     ok
+parallel  4         7.0757      3.47       706.6     ok
+parallel  24        2.7777      8.83       1800.0    ok
+
+boids = 10000
+mode      threads   ms/step     speedup    k boids/s determin
+-----     -------   --------    -------    --------- --------
+orig      1         81.0324     1.00       123.4     -
+orig      24        33.8171     2.40       295.7     ok
+parallel  1         84.1613     0.96       118.8     ok
+parallel  2         40.6980     1.99       245.7     ok
+parallel  3         29.5011     2.75       339.0     ok
+parallel  4         22.7915     3.56       438.8     ok
+parallel  24        8.8685      9.14       1127.6    ok
