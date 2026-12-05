@@ -2,14 +2,14 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Ekit** 是一个面向游戏引擎、仅包含头文件的 **C++20 ECS**（实体-组件-系统）库。它结合稀疏集存储与受 C# LINQ 和 Unity DOTS 启发的显式流畅 API，侧重于提高常用 ECS 操作的可读性，并在查询迭代中避免类型擦除和逐实体虚函数调用。
+**Ekit** 是一个面向游戏引擎、仅包含头文件的 **C++20 ECS**（实体-组件-系统）库。它结合密集原型列存储（SoA）、按类型分页的稀疏集，以及受 C# LINQ 和 Unity DOTS 启发的显式流畅 API，侧重于提高常用 ECS 操作的可读性，并在查询迭代中避免类型擦除和逐实体虚函数调用。
 
 [EnTT](https://github.com/skypjack/entt) 是一个成熟、功能丰富的 ECS 库。Ekit 规模较小，覆盖的功能范围也更窄，侧重显式注册和流畅查询。具体选择取决于项目需求。
 
 ## 设计理念
 
 1. **显式优于隐式**
-   - 组件必须在结构体中添加 `EKIT_COMPONENT(T)` 进行声明，并通过 `world.RegisterComponent<T>()` 显式注册，不进行隐式注册。
+   - 组件可通过 `EKIT_COMPONENT(T)` 声明，外部类型也可特化 `ekit::IsComponent<T>`。使用前在 World 中显式注册所需存储。
    - 使用未声明的组件会产生易读的 `static_assert`；使用未注册的组件会抛出清晰的 `EkitException`，并明确提示需要调用的方法。
    - 系统在类中声明自己的数据依赖（`Reads` / `Writes`）。
 
@@ -23,7 +23,7 @@
    - 流式查询链在编译期组合，不使用类型擦除或逐实体虚函数调用。
 
 4. **核心架构**
-   - 稀疏集存储、依赖感知的并行调度器、命名实体和事件系统，可作为声明式自动并行、编辑器集成和网络同步的基础组件。
+   - 密集原型和稀疏集存储、依赖感知的并行调度器、命名实体和事件系统，可作为声明式自动并行、编辑器集成和网络同步的基础组件。
 
 ## 快速开始
 
@@ -107,7 +107,7 @@ world.Query<Position, Velocity>()
 ## 功能
 
 - **实体（Entity）**：强类型、带世代编号的句柄，可安全处理失效句柄（`Entity::Null`、`IsAlive`，槽位回收时自动递增世代编号）。
-- **组件（Component）**：在类体内通过 `EKIT_COMPONENT(T)` 声明的 POD 结构体；使用 `world.RegisterComponent<T>()` 显式注册为 dense archetype SoA 存储，或使用 `world.RegisterSparseComponent<T>()` 注册为按类型的稀疏集（缓存友好的密集数组与交换删除）。
+- **组件（Component）** 可通过宏声明或为外部类型特化 `ekit::IsComponent<T>`。`RegisterComponent<T>()` 将平凡可复制类型放入密集原型列；`RegisterSparseComponent<T>()` 使用按类型分页的稀疏存储，也支持持有资源的组件。
 - **世界（World）**：实体创建与销毁、组件 `Add / Emplace / Set / Get / TryGet / Has / Remove / Patch / Clear`、命名实体、批量注册和 `ClearAll`。
 - **查询（Query）**：支持 `Where / With / Without / Optional / ForEach / Count` 的流畅查询，并从符合条件的存储中最小的那个开始迭代：
   ```cpp
@@ -176,6 +176,8 @@ World，跨模块传输的数据使用应用层定义的标识。
 
 需要 C++20（MSVC 19.29+、GCC 11+、Clang 14+）。
 
+通过 `add_subdirectory` 接入时，测试和示例默认关闭。可按需启用 `EKIT_BUILD_TESTS`、`EKIT_BUILD_EXAMPLES` 或 `EKIT_BUILD_BOIDS` 来构建相应目标。
+
 ## 案例：Boids
 
 `examples/boids/` 是一个基于 ekit 构建的鸟群模拟，演示了显式组件注册、流畅查询、带 `Reads/Writes` 声明的系统、并行调度器（四条规则系统并发执行）、空间哈希近邻查询和二阶段帧管线：
@@ -183,7 +185,7 @@ World，跨模块传输的数据使用应用层定义的标识。
 ```bash
 # 实时窗口（GLFW + OpenGL，GPU 渲染）。GLFW 不在本仓库内：
 # 先在仓库外克隆 https://github.com/chnnasn/glfw，然后：
-cmake -S . -B build -DEKIT_GLFW_ROOT=E:/Github/glfw
+cmake -S . -B build -DEKIT_BUILD_BOIDS=ON -DEKIT_BUILD_BOIDS_LIVE=ON -DEKIT_GLFW_ROOT=E:/Github/glfw
 cmake --build build --config Release --target ekit_boids_live
 ./build/examples/boids/Release/ekit_boids_live.exe --boids 220    # SPACE 暂停, R 重置, ESC 退出
 
@@ -195,126 +197,33 @@ powershell -ExecutionPolicy Bypass -File examples/boids/render.ps1 -Fps 30   # -
 
 详见 [examples/boids/README.zh-CN.md](examples/boids/README.zh-CN.md)。
 
-## 基准测试
+## 性能实测
 
-**根据用户提供的最新重测结论，ekit 在本轮遍历测试中已追平或超过 EnTT，主要优化重点转向随机访问和实体创建**，
-同时保持稀疏组件增删、实体销毁的优势，以及引用有效性、生命周期与查询语义。
-该轮重测的确切版本与逐轮数据尚未归档到本仓库；下方带版本的 EnTT 表格仍保留此前对照结果。
+2026-12-05 在 Intel Core i7-14650HX 上，用 MSVC Release 重测了 `92ba919`。下列耗时均取六轮中的后五轮中位数。
 
-### 当前优化：`4d2d014`
+| 工作负载 | 本轮观察 |
+| --- | --- |
+| 遍历 10 万个实体 | 同一个双组件查询更新 200 遍，密集存储用时 15.84 ms，稀疏存储 135.44 ms。 |
+| 反复增删标签 | 同样的 10 万个实体，增删 10 遍，稀疏存储用时 24.02 ms，密集存储 228.96 ms。 |
+| 模拟 10,000 只 Boid | 从 4 线程增至 24 线程，系统调度器从 33.35 变为 35.07 ms/步，查询与网格均并行时从 26.18 变为 9.11 ms/步。 |
+| 与 EnTT 4.0.0 对照 | 在独立对照程序中，10,000 只、4 线程时，ekit 调度器和 ekit 查询分块路径的耗时分别是 EnTT 的 1.365 倍和 0.931 倍（逐轮配对）。 |
 
-[分页存储报告](benchmarks/random_create.zh-CN.md)对照 `43e18e1` 与提交为 `4d2d014` 的实现：
-10 万实体、Windows x64、MSVC Release，固定逻辑 CPU 0，六轮舍弃首轮，取其余五轮中位数。
-稀疏与密集场景使用独立进程，并交替新旧版本运行顺序。
+频繁顺序更新和频繁改变组件组合，对存储布局的要求不同。Boids 的耗时还包含邻居搜索、网格重建和任务调度。跨库比值只描述表中指定的模拟负载。[测试方法与原始数据](benchmarks/README.zh-CN.md) · [Boids 完整对照表](benchmarks/boids_retest.zh-CN.md)
 
-| 稀疏操作 | 优化前（ms） | 优化后（ms） | 耗时减少 |
-| --- | ---: | ---: | ---: |
-| 创建实体并添加两个组件 | 10.80 | 7.25 | 33% |
-| 遍历更新 200 次 | 56.44 | 37.22 | 34% |
-| 随机读取 10 轮 | 24.55 | 10.72 | 56% |
-| 组件添加、移除 10 轮 | 15.81 | 10.98 | 31% |
-| 销毁全部实体 | 2.59 | 1.49 | 43% |
-
-这是 ekit 新旧版本对照，不是新的 EnTT 耗时比。稀疏分页存储在追加和预留容量时保持引用有效，
-删除后保留页面供复用；交换删除仍可能使引用失效。密集销毁本轮慢约 0.39 ms，完整报告保留了这一结果。
-继续按组件用途选择存储，迁移 Transform 等组件前先审计外部引用。
-
-[此前基准报告](benchmarks/ecs_comparison.zh-CN.md)收录下述原生 ECS 与 SceneWorld 结果；
-[基准索引](benchmarks/README.zh-CN.md)提供原始数据、复现脚本，并区分各版本对照与历史 Boids 测试。
-
-### 此前 ekit 与 EnTT 对比：原生 ECS 与引擎接入
-
-测试版本为 **ekit `3fcda56`**，引擎适配层为 **`dev_ekit` 分支的 `01f923f`**；对照库为 TomCat `main` 分支使用的 **EnTT 3.15.0**。
-测试环境与接入代码见 [TomCat_Engine / dev_ekit](https://github.com/chnnasn/TomCat_Engine/tree/dev_ekit)。
-
-测试在 **Intel Core i7-14650HX、Windows x64、MSVC Release** 环境下执行，**单线程运行六轮，舍弃首轮，取其余五轮中位数**。
-
-以下为 **10 万实体**的原生 ECS 测试结果，单位为毫秒，越低越好。
-
-| 测试项目 | EnTT | ekit 稀疏存储 | ekit 相对表现 |
-| --- | ---: | ---: | --- |
-| 创建实体并添加两个组件 | 4.07 | 8.80 | 耗时 2.17 倍 |
-| 双组件遍历更新 200 次 | 35.85 | 49.19 | 耗时增加 37% |
-| 随机读取 10 轮 | 3.72 | 13.97 | 耗时 3.75 倍 |
-| 组件添加、移除 10 轮 | 24.93 | 12.86 | 耗时减少 48% |
-| 销毁全部实体 | 5.80 | 1.69 | 耗时减少 71% |
-
-稀疏遍历相对 EnTT 的耗时差距，三次测试依次为 **7.28 倍 → 3.26 倍 → 1.37 倍**。
-查询优化取得了明显效果，但随机读取和实体创建仍落后于 EnTT。
-
-**密集存储**完成相同的 200 次遍历耗时 **13.74 ms**，相比 EnTT 的 35.85 ms，耗时减少约 **62%**。
-但其组件增删耗时为 EnTT 的 **6.55 倍**，适合结构稳定、频繁遍历的数据，不能据此认定密集存储全面更优。
-
-`dev_ekit` 新增的 **`SceneWorld::ForEach`** 使用该分支实际固定的依赖进行单独补测，不能将其依赖版本等同于上面的原生 ECS 测试版本：
-
-| 第二个组件覆盖率 | EnTT | SceneWorld | 耗时差距 |
-| --- | ---: | ---: | --- |
-| 1% | 0.455 ms | 0.575 ms | 多约 26% |
-| 10% | 3.991 ms | 5.786 ms | 多约 45% |
-| 100% | 35.687 ms | 41.959 ms | 多约 18% |
-
-以上均为 **10 万实体、200 次更新**，计时不包含创建和编辑器拾取管理等开销。
-
-在本次测试范围内，ekit 的稀疏组件增删、实体销毁快于当前 EnTT 对照，稀疏遍历已明显接近 EnTT；
-密集遍历在两个简单数据组件的用例中超过 EnTT。下一步优先优化随机访问和创建开销，
-同时保持组件引用有效性、生命周期与查询语义。**这些结果不能直接推广到复杂组件、多线程系统或整个引擎帧率。**
-
-### 当前 Boids 重测
-
-2026-09-21 已重跑当前 `055e1c9`（核心优化 `4d2d014`）的 Boids。i7-14650HX、Windows x64、MSVC Release，800×600、种子 20260810，20 步预热 + 120 步计时，六轮舍弃首轮，取五轮中位数。主图为 1/2/3/4 线程，24 线程另列；3 线程为单独补跑。
-
-10,000 boids，每步毫秒，越低越好：
-
-| 路径 | 1 线程 | 2 线程 | 3 线程 | 4 线程 | 24 线程 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| 系统调度器 | 102.12 | 59.69 | 67.71 | 40.35 | 40.31 |
-| 查询数据并行 + 网格 | 100.90 | 51.02 | 57.97 | 25.63 | 8.49 |
-
-![Boids cost](benchmarks/chart_boids_current_cost.zh.png)
-
-![Boids speedup](benchmarks/chart_boids_current_speedup.zh.png)
-
-加速比相对各路径自身单线程；两条路径的扩展表现应分别判断。Boids 使用密集组件，不能直接套用稀疏分页收益。所有已运行并行配置的位置校验和检查通过；计时不包含创建或渲染。本轮没有重跑 EnTT 或旧版，不能将跨日期变化视为版本提速。
-
-[完整报告、原始数据与复现方法](benchmarks/boids_retest.zh-CN.md).
-
-历史 Boids 和 EnTT v4 对照保留在[基准索引](benchmarks/README.zh-CN.md)，旧曲线与 GIF 不代表本轮结果。
+![两种 Boids 执行路径随线程数变化的加速比](benchmarks/chart_boids_current_speedup.zh.png)
 
 ## 构建与测试
 
-```bash
-cmake -S . -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release
-```
+两个 Release 测试程序各连续通过 10 次。常规套件含 87 个用例，单次执行通过 125,588 项检查。分配失败套件含 3 个用例，单次执行通过 145 项检查。
 
-## 单元测试
+- 实体销毁和 `ClearAll` 后，旧句柄仍失效。密集、稀疏及混合查询覆盖只读访问、可选组件和批量边界。
+- 调度器测试验证多个系统读写同一组件时的执行顺序。并行查询测试检查每个实体是否恰好被处理一次。
+- 分配失败测试在创建命名实体和调度系统时注入异常，随后验证创建回滚、已提交任务的收尾和重试结果。
 
-`tests/tests.cpp` 随库一起发布，通过 `ctest` 运行：**49 个测试用例 / 307 项断言，全部通过**。覆盖范围：
-
-| 领域 | 用例数 |
-| --- | --- |
-| 实体 - 世代编号、失效句柄安全、槽位回收 | 5 |
-| 组件 - 注册、增删改查、错误路径、清除 | 6 |
-| 查询 - ForEach、Where、With/Without/Optional、const 引用 | 6 |
-| 并行查询 - ForEachParallel 正确性、过滤、确定性写入 | 3 |
-| SoA 批查询 - ForEachBatch / ForEachBatchParallel | 3 |
-| World 快捷方法 - ForEach / ForEachParallel / ForEachBatch(Parallel) / Count | 3 |
-| 命名实体 | 1 |
-| 事件 - 订阅/派发、多个处理器 | 3 |
-| 系统与调度器 - 依赖排序、并行、双写串行、真实环检测 | 6 |
-| 组件声明 - 特性、手动特化 | 2 |
-| 稀疏组件 - 基础 CRUD、并行查询 | 2 |
-| 流处理 - ScratchSoa 收集后批处理 | 3 |
-| 回归 - 销毁后遍历、空闲槽访问、遍历中改组件、世代溢出、自退订、任务异常后调度器恢复 | 6 |
-| **合计** | **49 / 307** |
-
-运行方式：
-
-```bash
-cmake -S . -B build
-cmake --build build --config Release --target ekit_tests
-./build/Release/ekit_tests.exe        # 或 ctest --test-dir build -C Release
+```powershell
+cmake -S . -B build_test -DEKIT_BUILD_TESTS=ON -DEKIT_BUILD_BOIDS=OFF
+cmake --build build_test --config Release --target ekit_tests ekit_allocation_tests
+ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:10
 ```
 
 ## 项目结构
@@ -372,5 +281,4 @@ world.ReserveSparseComponent<Velocity>(100000);
 `ReserveArchetype<Ts...>` 为一个精确的密集组件组合预留容量，连续 Add 时也要考虑中间组合。
 密集存储仍要求平凡可复制类型；迁移 Transform 等组件前需要审计外部引用，不能统一迁移。
 
-详见[随机访问与创建优化记录](benchmarks/random_create.zh-CN.md)。上方历史 EnTT 对比仍对应其标明的版本，
-不会因本轮优化而自动更新。
+初版分页优化的测量方法见[随机访问与创建优化记录](benchmarks/random_create.zh-CN.md)。

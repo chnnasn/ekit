@@ -3,7 +3,7 @@
 [English](README.md) | [简体中文](README.zh-CN.md)
 
 **Ekit** is a header-only **C++20 ECS** (Entity-Component-System) library for game
-engines. It combines sparse-set storage with an explicit, fluent API influenced by
+engines. It combines dense archetype columns and per-type paged sparse sets with a fluent API influenced by
 C# LINQ and Unity DOTS. The project focuses on keeping common ECS operations readable
 while avoiding type erasure and per-entity virtual dispatch in query iteration.
 
@@ -14,8 +14,7 @@ and fluent queries. The appropriate choice depends on the requirements of the pr
 ## Design philosophy
 
 1. **Explicit over implicit**
-   - Components must be declared by adding `EKIT_COMPONENT(T)` inside the struct and explicitly registered:
-     `world.RegisterComponent<T>()`. No magic implicit registration.
+   - Declare components with `EKIT_COMPONENT(T)` or specialize `ekit::IsComponent<T>` for an external type. Explicitly register the chosen storage in each World before use.
    - Using an undeclared component produces a readable `static_assert`; using an
      unregistered one throws a clear `EkitException` telling you exactly what to call.
    - Systems declare their data dependencies (`Reads` / `Writes`) inside the class.
@@ -31,7 +30,7 @@ and fluent queries. The appropriate choice depends on the requirements of the pr
      per-entity virtual calls.
 
 4. **Core architecture**
-   - Sparse-set storage, a dependency-aware parallel scheduler, named entities, and an
+   - Dense archetypes, sparse sets, a dependency-aware parallel scheduler, named entities, and an
      event system provide building blocks for declarative auto-parallelization, editor
      integration, and network synchronization.
 
@@ -121,10 +120,7 @@ A runnable tour of the ergonomic surface lives in
 
 - **Entity** — strong-typed, generation-based handle with dangling-handle safety
   (`Entity::Null`, `IsAlive`, automatic slot recycling with generation bumps).
-- **Component** — POD structs declaring `EKIT_COMPONENT(T)` inside the class body; explicit
-  `world.RegisterComponent<T>()` for dense archetype SoA storage, or
-  `world.RegisterSparseComponent<T>()` for per-type sparse sets (cache-friendly
-  dense arrays, swap-and-pop removal).
+- **Component** — declare a component with the macro or specialize `ekit::IsComponent<T>` for an external type. `RegisterComponent<T>()` uses dense archetype columns for trivially copyable types. `RegisterSparseComponent<T>()` uses per-type paged storage and supports owning components.
 - **World** — entity create/destroy, component `Add / Emplace / Set / Get / TryGet /
   Has / Remove / Patch / Clear`, named entities, batch registration, `ClearAll`.
 - **Query** — fluent queries with `Where / With / Without / Optional / ForEach / Count`,
@@ -201,6 +197,8 @@ Header-only, zero runtime dependencies:
 
 Requires C++20 (MSVC 19.29+, GCC 11+, Clang 14+).
 
+When integrated with `add_subdirectory`, the tests and examples are disabled by default. Enable `EKIT_BUILD_TESTS`, `EKIT_BUILD_EXAMPLES` or `EKIT_BUILD_BOIDS` to build the corresponding targets.
+
 ## Case study: Boids
 
 `examples/boids/` is a flocking simulation built on ekit. It demonstrates
@@ -211,7 +209,7 @@ spatial-hash neighbor queries, and a two-phase frame pipeline:
 ```bash
 # Real-time window (GLFW + OpenGL, GPU rendering). GLFW is NOT part of this
 # repo: clone https://github.com/chnnasn/glfw outside the repo, then:
-cmake -S . -B build -DEKIT_GLFW_ROOT=E:/Github/glfw
+cmake -S . -B build -DEKIT_BUILD_BOIDS=ON -DEKIT_BUILD_BOIDS_LIVE=ON -DEKIT_GLFW_ROOT=E:/Github/glfw
 cmake --build build --config Release --target ekit_boids_live
 ./build/examples/boids/Release/ekit_boids_live.exe --boids 220    # SPACE pause, R reset, ESC quit
 
@@ -223,147 +221,33 @@ powershell -ExecutionPolicy Bypass -File examples/boids/render.ps1 -Fps 30   # -
 
 See [examples/boids/README.md](examples/boids/README.md) for details.
 
-## Benchmarks
+## Benchmark results
 
-**According to the latest user-reported retest, ekit matched or exceeded EnTT in
-the tested traversal workloads. Random access and entity creation remain the
-main optimization priorities**, while preserving sparse component churn and
-entity destruction performance, reference validity, lifetimes and query semantics.
-That retest's exact revisions and per-round measurements have not yet been
-archived here; the versioned tables below remain the earlier comparison.
+Release measurements from 2026-12-05 use ekit `92ba919`, MSVC, and an Intel Core i7-14650HX. Times are medians of the last five of six rounds.
 
-### Current optimization: `4d2d014`
-
-The [paged storage report](benchmarks/random_create.md) compares `43e18e1` with
-the implementation committed as `4d2d014`: 100,000 entities, Windows x64, MSVC
-Release, logical CPU 0, six rounds with the first discarded and five-round medians.
-Sparse and dense workloads run in separate processes, alternating version order.
-
-| Sparse operation | Before (ms) | After (ms) | Time reduction |
-| --- | ---: | ---: | ---: |
-| Create entities and add two components | 10.80 | 7.25 | 33% |
-| Traversal/update, 200 passes | 56.44 | 37.22 | 34% |
-| Random reads, 10 passes | 24.55 | 10.72 | 56% |
-| Component add/remove, 10 rounds | 15.81 | 10.98 | 31% |
-| Destroy all entities | 2.59 | 1.49 | 43% |
-
-These are ekit version-to-version measurements, not new EnTT ratios. Paged sparse
-storage preserves references on append/reserve and retains pages after removal
-for reuse; swap-and-pop removal can still invalidate references. Dense destruction
-took about 0.39 ms longer in this run, as recorded in the full report. Storage
-selection remains component-specific; audit retained references before migrating
-Transform or other components to dense storage.
-
-The [benchmark index](benchmarks/README.md) links the raw data, reproduction
-script, earlier EnTT comparison and historical Boids measurements.
-
-### Earlier ekit vs EnTT comparison: native ECS and engine integration
-
-The native ECS test uses **ekit `3fcda56`**; the engine adapter is **`01f923f` on
-`dev_ekit`**. The comparison uses **EnTT 3.15.0**, as used by TomCat's `main` branch.
-Test environment and integration code:
-[TomCat_Engine / dev_ekit](https://github.com/chnnasn/TomCat_Engine/tree/dev_ekit).
-
-Hardware/software: **Intel Core i7-14650HX, Windows x64, MSVC Release**.
-Tests run **single-threaded for six rounds, discarding the first and reporting
-the median of the remaining five**.
-
-Native ECS results for **100,000 entities**, in milliseconds; lower is better:
-
-| Operation | EnTT | ekit sparse | ekit relative time |
-| --- | ---: | ---: | --- |
-| Create entities and add two components | 4.07 | 8.80 | 2.17× |
-| Two-component traversal/update, 200 passes | 35.85 | 49.19 | 37% more |
-| Random reads, 10 passes | 3.72 | 13.97 | 3.75× |
-| Component add/remove, 10 rounds | 24.93 | 12.86 | 48% less |
-| Destroy all entities | 5.80 | 1.69 | 71% less |
-
-Across three successive benchmark reports, sparse traversal time relative to EnTT narrowed from
-**7.28× → 3.26× → 1.37×**. Query optimization has substantially improved traversal;
-random reads and entity creation still trail EnTT.
-
-**Dense storage** completes the same 200 traversal passes in **13.74 ms**, about
-**62% less time** than EnTT's 35.85 ms. Its component add/remove time is **6.55×**
-EnTT's, however. It suits frequently traversed data with infrequent structural
-changes; these results do not make dense storage universally preferable.
-
-The new **`SceneWorld::ForEach`** adapter was separately tested using the dependency
-actually pinned by `dev_ekit`, rather than assuming it uses the native test's ekit
-revision:
-
-| Second-component coverage | EnTT | SceneWorld | Relative time |
-| --- | ---: | ---: | --- |
-| 1% | 0.455 ms | 0.575 ms | About 26% more |
-| 10% | 3.991 ms | 5.786 ms | About 45% more |
-| 100% | 35.687 ms | 41.959 ms | About 18% more |
-
-All adapter measurements use **100,000 entities and 200 updates**, excluding
-creation and editor picking management.
-
-In this workload, sparse component churn and entity destruction outperform the
-EnTT comparison, sparse traversal is much closer, and dense traversal outperforms
-EnTT for two simple data components. The next priorities are random access and
-creation overhead while preserving reference validity, lifetimes and query
-semantics. **These results do not generalize directly to complex components,
-multithreaded systems or whole-engine frame rates.**
-
-### Current Boids retest
-
-Current `055e1c9` Boids (core optimization `4d2d014`) was rerun on 2026-09-21: i7-14650HX, Windows x64, MSVC Release, 800×600, seed 20260810, 20 warmup + 120 timed steps, five-round medians after discarding the first of six rounds. Primary charts cover 1/2/3/4 threads; 24 threads is listed separately. Three threads was a supplemental run.
-
-10,000 boids, milliseconds per step; lower is better:
-
-| Path | 1 thread | 2 threads | 3 threads | 4 threads | 24 threads |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| System scheduler | 102.12 | 59.69 | 67.71 | 40.35 | 40.31 |
-| Data-parallel queries + grid | 100.90 | 51.02 | 57.97 | 25.63 | 8.49 |
-
-![Boids cost](benchmarks/chart_boids_current_cost.en.png)
-
-![Boids speedup](benchmarks/chart_boids_current_speedup.en.png)
-
-Speedups use each path's own single-thread median; interpret the two paths separately. Boids uses dense components, so sparse paging gains do not directly transfer. Position checksum checks passed for all tested parallel configurations; timings exclude creation and rendering. Neither EnTT nor the old revision was rerun, so cross-date changes do not establish version speedups.
-
-[Full report, raw data and reproduction](benchmarks/boids_retest.md).
-
-Historical Boids and EnTT v4 comparisons remain in the [benchmark index](benchmarks/README.md); old curves and GIFs do not represent this run.
-
-## Building & testing
-
-```bash
-cmake -S . -B build
-cmake --build build --config Release
-ctest --test-dir build -C Release
-```
-
-## Unit tests
-
-`tests/tests.cpp` ships with the library and is run via `ctest`:
-**49 test cases / 307 assertions, all passing.** Coverage:
-
-| area | tests |
+| Workload | Result |
 | --- | --- |
-| Entity - generation, stale-handle safety, slot recycling | 5 |
-| Components - registration, CRUD, error paths, clear | 6 |
-| Queries - ForEach, Where, With/Without/Optional, const refs | 6 |
-| Parallel queries - ForEachParallel correctness, filters, deterministic writes | 3 |
-| SoA batch queries - ForEachBatch / ForEachBatchParallel | 3 |
-| World shortcuts - ForEach / ForEachParallel / ForEachBatch(Parallel) / Count | 3 |
-| Named entities | 1 |
-| Events - subscribe/emit, multiple handlers | 3 |
-| Systems & Scheduler - dependency ordering, parallelism, writer serialization, genuine-cycle detection | 6 |
-| Component declarations - traits, manual specialization | 2 |
-| Sparse components - basic CRUD, parallel queries | 2 |
-| Stream processing - ScratchSoa collect-then-batch | 3 |
-| Regression - destroy-then-iterate, free-slot access, mutation during iteration, generation overflow, self-unsubscribe, scheduler recovery after a task exception | 6 |
-| **Total** | **49 / 307** |
+| Scan 100,000 entities | Reusing a two-component query for 200 updates took 15.84 ms with dense storage and 135.44 ms with sparse storage. |
+| Repeatedly add and remove a tag | Ten passes over the same 100,000 entities took 24.02 ms with sparse storage and 228.96 ms with dense storage. |
+| Simulate 10,000 boids | Moving from four to 24 threads changed scheduler time from 33.35 to 35.07 ms/step. Parallel queries with a parallel grid went from 26.18 to 9.11 ms/step. |
+| Compare with EnTT 4.0.0 | At 10,000 boids and four threads in the comparison executable, median paired ekit/EnTT time ratios were 1.365 for system scheduling and 0.931 for query-level parallelism. |
 
-Run them with:
+Sequential updates and frequent changes in component membership favor different storage layouts. The Boids timings also include neighbor search, grid rebuilds and scheduling. The cross-library ratios apply to this simulation configuration. [Methods and source data](benchmarks/README.md) · [Full Boids comparison](benchmarks/boids_retest.md)
 
-```bash
-cmake -S . -B build
-cmake --build build --config Release --target ekit_tests
-./build/Release/ekit_tests.exe        # or: ctest --test-dir build -C Release
+![Boids speedup by thread count for the two execution paths](benchmarks/chart_boids_current_speedup.en.png)
+
+## Build and test
+
+Both Release test executables passed ten consecutive runs. Each run of the main suite executed 87 cases and passed 125,588 checks. The allocation-failure suite executed three cases and passed 145 checks per run.
+
+- Entity destruction and `ClearAll` invalidate stale handles. Dense, sparse and mixed queries cover read-only access, optional components and batch boundaries.
+- Scheduler regression tests check ordering when systems update the same component. Parallel query tests check that each entity is visited exactly once.
+- Allocation-failure tests inject exceptions during named entity creation and system scheduling, then verify rollback, completion of submitted work and successful retries.
+
+```powershell
+cmake -S . -B build_test -DEKIT_BUILD_TESTS=ON -DEKIT_BUILD_BOIDS=OFF
+cmake --build build_test --config Release --target ekit_tests ekit_allocation_tests
+ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:10
 ```
 
 ## Project layout
@@ -443,8 +327,7 @@ live components. Removing components destroys them immediately but retains page
 capacity for reuse; `ClearComponent`, `ClearAll`, or storage destruction releases
 the component pages. This trades retained peak capacity and per-pool page slack
 for fewer allocations during churn. See the [random-access/creation study](benchmarks/random_create.md)
-for the implementation, measurements and safety checks; earlier EnTT results
-above remain tied to their stated versions.
+for the original paging measurements and safety checks.
 
 Queries with required sparse components (including `With`) start from the smallest
 required sparse pool. `Optional` and `Without` never select the driving pool.
