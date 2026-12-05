@@ -28,7 +28,6 @@
 #include "query.hpp"
 
 #include <algorithm>
-#include <any>
 #include <bit>
 #include <cstdint>
 #include <deque>
@@ -67,12 +66,12 @@ struct HandlerSlot {
 // weakly by every EventSubscription, which removes the dangling-World hazard.
 // Unsubscribed slots are recycled through a per-event free list (generation
 // bumped on reuse) so long-lived worlds with heavy subscribe/unsubscribe churn
-// do not grow their slot vectors monotonically.
+// do not grow their slot containers monotonically.
 class EventBus {
 public:
     std::pair<std::size_t, std::uint32_t> Subscribe(std::size_t event_id,
                                                     std::function<void(const void*)> fn) {
-        std::vector<HandlerSlot>& slots = sinks_[event_id];
+        std::deque<HandlerSlot>& slots = sinks_[event_id];
         std::vector<std::size_t>& free = free_slots_[event_id];
         // Do not reuse free slots while an Emit is active: reusing a slot at
         // index < count could overwrite a handler or fire the newly subscribed
@@ -95,7 +94,7 @@ public:
         if (it == sinks_.end()) {
             return;
         }
-        std::vector<HandlerSlot>& slots = it->second;
+        std::deque<HandlerSlot>& slots = it->second;
         if (index >= slots.size()) {
             return;
         }
@@ -120,7 +119,7 @@ public:
         if (it == sinks_.end()) {
             return false;
         }
-        const std::vector<HandlerSlot>& slots = it->second;
+        const std::deque<HandlerSlot>& slots = it->second;
         return index < slots.size() && slots[index].alive &&
                slots[index].generation == generation;
     }
@@ -141,11 +140,11 @@ public:
         ++emit_depth_;
         EmitGuard guard{this};
 
-        // Keep a reference to the vector (unordered_map references survive
+        // Keep a reference to the deque (unordered_map references survive
         // rehash) and iterate by index up to the initial snapshot count so a
         // callback calling Subscribe cannot invalidate iterators or trigger
         // newly added handlers within the same Emit.
-        std::vector<HandlerSlot>& slots = it->second;
+        std::deque<HandlerSlot>& slots = it->second;
         const std::size_t count = slots.size();
         for (std::size_t i = 0; i < count; ++i) {
             if (slots[i].alive) {
@@ -171,7 +170,7 @@ private:
         }
     }
 
-    std::unordered_map<std::size_t, std::vector<HandlerSlot>> sinks_;
+    std::unordered_map<std::size_t, std::deque<HandlerSlot>> sinks_;
     std::unordered_map<std::size_t, std::vector<std::size_t>> free_slots_;
     std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
     std::size_t emit_depth_ = 0;
