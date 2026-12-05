@@ -1,8 +1,8 @@
 {
-  "revision": "055e1c955e385839ffdbfef63d6926bb50ead677",
-  "date": "2026-09-21",
+  "revision": "92ba9198dd6b2d9cd84d2929af27e5ef65c0b8c3",
+  "date": "2026-12-05",
   "cpu": "Intel Core i7-14650HX",
-  "os": "Windows 11 Pro 10.0.26200 x64",
+  "os": "Windows x64 10.0.26300",
   "compiler": "MSVC 19.50.35724.0 Release /O2",
   "affinity": "all 24 logical CPUs (mask 0xFFFFFF), OS scheduling",
   "rounds": 6,
@@ -22,24 +22,53 @@
     5000,
     10000
   ],
-  "primary_threads": [
+  "note": "All thread counts run in the same matrix. Fresh processes alternate scheduler/parallel order between rounds. The EnTT comparison runs after each pair. Storage benchmarks run separately, fixed to logical CPU 0.",
+  "source_sha256": {
+    "include/ekit/component.hpp": "b3ee17f4b7110b34c2f5ad9f4162216a3330d4e37dff06c6f96bc70cc6eebf23",
+    "include/ekit/core.hpp": "96ba5ba982630e11c2f08b0cfbd04a07d2834f382ccf976f795e37033578362e",
+    "include/ekit/ekit.hpp": "aaed6947566ea7358a00083d1c63d3e83cd5dcc3befe0f5587abaf17c4bc0545",
+    "include/ekit/entity.hpp": "8e847b667a6f206ef4e90eedc4b94d078e330207be771543ec654b35ed8ee0e2",
+    "include/ekit/parallel.hpp": "7708c1752d8970a9d0e0af99146150a13f64798780714c1cdef2be6829a4c719",
+    "include/ekit/query.hpp": "1543f6a68d554d9d2eb43bce65d51be7e3ebb61d38a7489c9b3db3715a7d3c27",
+    "include/ekit/scheduler.hpp": "03525f80d025e02986da2fab8c2b081c35d80a58dc37c014fbb99b0262bf6b36",
+    "include/ekit/stream.hpp": "5aff133d5ba02dbbcf0aba8e64c44ccae568ce7b9f342c8434dc09a25362dc64",
+    "include/ekit/system.hpp": "afe81a4ca42e5cebc20c3cde17a283fd1200eee78368582282fd0c7262ffbbff",
+    "include/ekit/world.hpp": "bbba9dd45608fba390604dd710098a6711d9ba7c1f8195b59e177b0d039ba4b0",
+    "examples/boids/boids.hpp": "7020e6ab87c8d69810f20f07e16f1dd0cdb35241c716b8a8ee377714e31083eb",
+    "examples/boids/bench.cpp": "2e73fbc3a98b8fe551f5e58e1fb655c4f791b90384c8a901d368c2957e9022a0",
+    "examples/boids/bench_parallel.cpp": "7b62cb40dc2dce3c2325d619f5036980f18ae74401e4d01063456d5431574037",
+    "examples/boids/compare_bench.cpp": "024b3f7c24d3adc183eebe9a36c559e6221117d9e3f8ef9b81cb04c246f392af",
+    "examples/boids/entt_impl.hpp": "fb1f3fc663584994f09625d53d75678739c6bd042820ab0c2350e65faf0454c3",
+    "benchmarks/access_paths.cpp": "e939aefc4ecd2b6b49017a1595b39f12b7316c6336860b772b52ac2559f036f1",
+    "benchmarks/random_create.cpp": "61b1605d1ef8462bb6d863e840cced1fdea6d34808fa84c505b760691c25f334"
+  },
+  "raw_directory": "runs/92ba919",
+  "threads": [
+    1,
+    2,
+    3,
+    4,
+    24
+  ],
+  "entt_version": "4.0.0",
+  "entt_revision": "85c6bba014049b5de8fad49d25424df2f1f6a8c1",
+  "matplotlib_version": "3.10.6",
+  "compare_boids": [
+    200,
+    1000,
+    5000,
+    10000
+  ],
+  "compare_threads": [
     1,
     2,
     3,
     4
   ],
-  "extra_threads": [
-    24
-  ],
-  "note": "3-thread samples collected in a separate six-round supplement; original scheduler/parallel order alternates by round. No historical executable or EnTT run in this study.",
-  "source_sha256": {
-    "include/ekit/world.hpp": "dbb31ab8531187a3d2e6e5a14202163f24f30920712dd6f0778069aa1c9b850d",
-    "include/ekit/component.hpp": "fa8d53b3dc5e0d49593aabfbba2606d47ba3fd121fc2048bca7ea53adf3741b3",
-    "include/ekit/query.hpp": "e6613236804409bb61ef1c2d3292aec5ef6c0f0bd92777235430cc629be0c566",
-    "include/ekit/scheduler.hpp": "d6081d9ee418e24d5c6bae526e527933ae638e8b014304080e2b98beb8705262",
-    "include/ekit/parallel.hpp": "0e18698b975f4a9e812234b9995dd9a47e7cdd963824e577467d3063fe062a30",
-    "examples/boids/boids.hpp": "51ce86f49d334854d766fcb0cbb9dd967b158ce0f1cbeab4b4c299d9887720d7",
-    "examples/boids/bench.cpp": "2e73fbc3a98b8fe551f5e58e1fb655c4f791b90384c8a901d368c2957e9022a0",
-    "examples/boids/bench_parallel.cpp": "5f304946bd08f5e857d95dcecd008810da7a9d8a3335f48dcc7f11838c13aa3d"
-  }
+  "compare_steps": 30,
+  "compare_warmup": 10,
+  "storage_entities": 100000,
+  "storage_affinity_mask": 1,
+  "storage_seed": 20260921,
+  "hash_format": "SHA-256 of canonical Git blob contents (LF)"
 }
