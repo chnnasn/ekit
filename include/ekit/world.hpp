@@ -294,45 +294,68 @@ public:
     // =====================================================================
 
     Entity Create() {
-        EntityId index;
-        EntityGeneration generation;
-        bool grew = false;
+        const auto aid = EmptyArchetypeId();
+        auto& empty = *archetypes_[aid];
+        const auto row = empty.RowCount();
         if (!free_list_.empty()) {
-            index = free_list_.back();
+            const EntityId index = free_list_.back();
+            const Entity entity(index, entities_[index].GetGeneration());
+            empty.PushRow(index);
             free_list_.pop_back();
-            generation = entities_[index].GetGeneration();
-            if (generation == 0) {
-                index = static_cast<EntityId>(entities_.size());
-                generation = 1;
-                entities_.emplace_back(index, generation);
-                alive_.push_back(1);
-                entity_archetype_.push_back(0);
-                entity_row_.push_back(0);
-                grew = true;
-            } else {
-                entities_[index] = Entity(index, generation);
-                alive_[index] = 1;
-            }
-        } else {
-            index = static_cast<EntityId>(entities_.size());
-            generation = 1;
-            entities_.emplace_back(index, generation);
+            entities_[index] = entity;
+            alive_[index] = 1;
+            entity_archetype_[index] = aid;
+            entity_row_[index] = row;
+            ++alive_count_;
+            return entity;
+        }
+
+        const std::size_t size = entities_.size();
+        if (size > (std::numeric_limits<EntityId>::max)() || size == entities_.max_size()) {
+            throw EkitException("ekit: entity slots exhausted.");
+        }
+        const Entity entity(static_cast<EntityId>(size), 1);
+        const auto mask_size = SparseMaskSize(size + 1, sparse_words_);
+        try {
+            entities_.push_back(entity);
             alive_.push_back(1);
-            entity_archetype_.push_back(0);
-            entity_row_.push_back(0);
-            grew = true;
+            entity_archetype_.push_back(aid);
+            entity_row_.push_back(row);
+            entity_sparse_mask_.resize(mask_size);
+            empty.PushRow(entity.GetIndex());
+        } catch (...) {
+            entities_.resize(size);
+            alive_.resize(size);
+            entity_archetype_.resize(size);
+            entity_row_.resize(size);
+            entity_sparse_mask_.resize(mask_size - sparse_words_);
+            throw;
         }
         ++alive_count_;
-        if (grew && sparse_words_ != 0) {
-            entity_sparse_mask_.resize(entities_.size() * sparse_words_, 0);
-        }
-        PlaceInArchetype(index, EmptyArchetypeId());
-        return Entity(index, generation);
+        return entity;
     }
 
     Entity Create(std::string_view name) {
-        Entity e = Create();
-        SetName(e, name);
+        const bool reused = !free_list_.empty();
+        const Entity e = Create();
+        try {
+            SetName(e, name);
+        } catch (...) {
+            archetypes_[empty_archetype_id_]->RemoveRow(entity_row_[e.GetIndex()]);
+            if (reused) {
+                entities_[e.GetIndex()] = Entity(0, e.GetGeneration());
+                alive_[e.GetIndex()] = 0;
+                free_list_.push_back(e.GetIndex()); // Create just popped this slot
+            } else {
+                entities_.pop_back();
+                alive_.pop_back();
+                entity_archetype_.pop_back();
+                entity_row_.pop_back();
+                entity_sparse_mask_.resize(entity_sparse_mask_.size() - sparse_words_);
+            }
+            --alive_count_;
+            throw;
+        }
         return e;
     }
 
@@ -407,16 +430,21 @@ public:
         if (!IsAlive(e)) {
             throw EkitException("ekit: cannot name a dead entity.");
         }
-        const auto index = e.GetIndex();
-        if (auto it = entity_to_name_.find(index); it != entity_to_name_.end()) {
-            name_to_entity_.erase(it->second);
+        std::string key(name);
+        auto [owner, new_name] = name_to_entity_.try_emplace(key, e);
+        if (!new_name && owner->second == e) return;
+        try {
+            auto [entry, unnamed] = entity_to_name_.try_emplace(e.GetIndex());
+            if (!unnamed) name_to_entity_.erase(entry->second);
+            entry->second.swap(key);
+        } catch (...) {
+            if (new_name) name_to_entity_.erase(owner);
+            throw;
         }
-        const std::string key(name);
-        if (auto it = name_to_entity_.find(key); it != name_to_entity_.end() && it->second != e) {
-            entity_to_name_.erase(it->second.GetIndex());
+        if (!new_name) {
+            entity_to_name_.erase(owner->second.GetIndex());
+            owner->second = e;
         }
-        name_to_entity_[key] = e;
-        entity_to_name_[index] = key;
     }
 
     // Name of an entity, or "" when the entity is dead / was never named.
@@ -618,6 +646,7 @@ public:
     }
 
     void ClearAll() {
+        free_list_.reserve(entities_.size() - 1);
         for (auto& a : archetypes_) {
             a->Clear();
         }
@@ -627,14 +656,21 @@ public:
             }
         }
         free_list_.clear();
-        entities_.assign(1, Entity::Null);
-        alive_.assign(1, 0);
-        entity_archetype_.assign(1, 0);
-        entity_row_.assign(1, 0);
+        for (std::size_t i = entities_.size() - 1; i > 0; --i) {
+            auto generation = entities_[i].GetGeneration();
+            if (alive_[i]) {
+                generation = static_cast<EntityGeneration>(generation + 1);
+                entities_[i] = Entity(0, generation);
+                alive_[i] = 0;
+            }
+            if (generation != 0) {
+                free_list_.push_back(static_cast<EntityId>(i));
+            }
+        }
         alive_count_ = 0;
         name_to_entity_.clear();
         entity_to_name_.clear();
-        entity_sparse_mask_.assign(sparse_words_, 0);
+        std::fill(entity_sparse_mask_.begin(), entity_sparse_mask_.end(), 0);
     }
 
     // =====================================================================
@@ -746,16 +782,16 @@ public:
     std::size_t EntityRow(EntityId index) const { return entity_row_[index]; }
 
     void ReserveEntities(std::size_t capacity) {
-        if (capacity >= entities_.max_size()) {
+        if (capacity >= entities_.max_size() || capacity > (std::numeric_limits<EntityId>::max)()) {
             throw EkitException("ekit: entity capacity is too large.");
         }
+        const auto mask_size = SparseMaskSize(capacity + 1, sparse_words_);
         entities_.reserve(capacity + 1);
         alive_.reserve(capacity + 1);
         entity_archetype_.reserve(capacity + 1);
         entity_row_.reserve(capacity + 1);
-        free_list_.reserve(capacity);
         if (sparse_words_ != 0) {
-            entity_sparse_mask_.reserve((capacity + 1) * sparse_words_);
+            entity_sparse_mask_.reserve(mask_size);
         }
         archetypes_[EmptyArchetypeId()]->Reserve(capacity);
     }
@@ -1091,16 +1127,14 @@ private:
         }
         const std::size_t id = archetypes_.size();
         archetypes_.push_back(std::move(a));
-        archetype_index_.emplace(types, id);
+        try {
+            archetype_index_.emplace(types, id);
+        } catch (...) {
+            archetypes_.pop_back();
+            throw;
+        }
         ++storage_version_;
         return id;
-    }
-
-    void PlaceInArchetype(EntityId index, std::size_t aid) {
-        Archetype& a = *archetypes_[aid];
-        a.PushRow(index);
-        entity_archetype_[index] = aid;
-        entity_row_[index] = a.RowCount() - 1;
     }
 
     void EraseFromArchetype(std::size_t aid, std::size_t row) {
@@ -1130,12 +1164,19 @@ private:
     // number of registered sparse component types).
     // -----------------------------------------------------------------
 
+    std::size_t SparseMaskSize(std::size_t slots, std::size_t words) const {
+        if (words && slots > entity_sparse_mask_.max_size() / words) {
+            throw EkitException("ekit: sparse membership mask is too large.");
+        }
+        return slots * words;
+    }
+
     void GrowSparseMask(std::size_t words) {
         if (words <= sparse_words_) {
             return;
         }
         const std::size_t count = entities_.size();
-        std::vector<std::uint64_t> fresh(count * words, 0);
+        std::vector<std::uint64_t> fresh(SparseMaskSize(count, words), 0);
         for (std::size_t i = 0; i < count; ++i) {
             for (std::size_t w = 0; w < sparse_words_; ++w) {
                 fresh[i * words + w] = entity_sparse_mask_[i * sparse_words_ + w];
