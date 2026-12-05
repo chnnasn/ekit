@@ -297,10 +297,9 @@ public:
     }
 
     // Appends an empty row (component bytes are zero-initialized).
-    // Pre-reserves every column before committing so an allocation failure
-    // leaves row counts and column sizes consistent.
+    // Reserve column bytes first, then let push_back grow the entity vector
+    // geometrically. All potentially throwing allocations precede column resize.
     void PushRow(EntityId entity) {
-        entities.reserve(entities.size() + 1);
         for (std::size_t k = 0; k < columns.size(); ++k) {
             columns[k].Reserve(columns[k].Size() + sizes[k]);
         }

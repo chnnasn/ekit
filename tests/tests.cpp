@@ -198,6 +198,37 @@ TEST(component_unregistered_throws) {
     CHECK(!world.IsComponentRegistered<Velocity>());
 }
 
+TEST(component_registration_holes_are_world_local) {
+    struct First { EKIT_COMPONENT(First); };
+    struct Second { EKIT_COMPONENT(Second); };
+    ekit::World other;
+    ekit::World world;
+    other.RegisterSparseComponent<First>();
+    world.RegisterComponent<Second>();
+
+    CHECK(!world.IsComponentRegistered<First>());
+    CHECK_THROWS_AS(world.TryGet<First>(world.Create()), ekit::EkitException);
+    const auto id = world.RegisterComponent<First>();
+    CHECK_EQ(world.RegisterComponent<First>(), id);
+    CHECK_EQ(world.GetRegisteredComponentCount(), 2u);
+    CHECK_THROWS_AS(world.RegisterSparseComponent<First>(), ekit::EkitException);
+    CHECK(other.IsSparseComponent<First>());
+}
+
+TEST(archetype_row_growth_is_amortized) {
+    ekit::Archetype archetype;
+    std::size_t growths = 0;
+    for (ekit::EntityId i = 1; i <= 2048; ++i) {
+        const auto capacity = archetype.entities.capacity();
+        archetype.PushRow(i);
+        if (archetype.entities.capacity() != capacity) {
+            ++growths;
+        }
+    }
+    CHECK(growths < 128);
+    CHECK_EQ(archetype.RowCount(), 2048u);
+}
+
 TEST(component_dead_entity_throws) {
     ekit::World world;
     world.RegisterComponent<Position>();

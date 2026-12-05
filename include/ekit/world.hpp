@@ -47,7 +47,7 @@
 namespace ekit {
 
 // Storage backend for a component type.
-enum class StorageKind { Dense, Sparse };
+enum class StorageKind { Dense, Sparse, Unregistered };
 
 class World;
 
@@ -238,13 +238,18 @@ public:
     ComponentTypeId RegisterComponent() {
         static_assert(std::is_trivially_copyable_v<T>,
                       "ekit: dense components must be trivially copyable; use RegisterSparseComponent<T>().");
-        return RegisterComponentImpl<T>(StorageKind::Dense);
+        return RegisterComponentImpl<T, StorageKind::Dense>();
     }
 
     // Registers T in a per-type sparse set instead of the archetype storage.
     template<typename T>
     ComponentTypeId RegisterSparseComponent() {
-        return RegisterComponentImpl<T>(StorageKind::Sparse);
+        if constexpr (std::is_move_assignable_v<T>) {
+            return RegisterComponentImpl<T, StorageKind::Sparse>();
+        } else {
+            static_assert(std::is_move_assignable_v<T>,
+                          "ekit: sparse components must support move assignment for swap removal.");
+        }
     }
 
     template<typename... Ts>
@@ -257,11 +262,8 @@ public:
         static_assert(IsComponent<T>::value,
                       "ekit: T is not declared as a component. Add 'EKIT_COMPONENT(T)'.");
         const auto id = ComponentTypeIdOf<T>();
-        if (id == kInvalidComponentTypeId || static_cast<std::size_t>(id) >= component_infos_.size() ||
-            component_infos_[id].size == 0) {
-            throw EkitException("ekit: component '" + std::string(ComponentNameOf<T>()) +
-                                "' is not registered in this World. Call world.RegisterComponent<" +
-                                ComponentNameOf<T>() + ">() first.");
+        if (id >= component_kinds_.size() || component_kinds_[id] == StorageKind::Unregistered) {
+            ThrowUnregistered(ComponentNameOf<T>());
         }
         return id;
     }
@@ -269,8 +271,7 @@ public:
     template<typename T>
     bool IsComponentRegistered() const {
         const auto id = ComponentTypeIdOf<T>();
-        return id != kInvalidComponentTypeId && static_cast<std::size_t>(id) < component_infos_.size() &&
-               component_infos_[id].size != 0;
+        return id < component_kinds_.size() && component_kinds_[id] != StorageKind::Unregistered;
     }
 
     // Whether T is stored in a sparse set (true) or an archetype (false).
@@ -468,7 +469,7 @@ public:
         if (component_kinds_[id] == StorageKind::Sparse) {
             auto& storage = SparseStorageAt<T>(id);
             if (T* existing = storage.TryGet(e.GetIndex())) {
-                *existing = T{std::forward<Args>(args)...};
+                *existing = T(std::forward<Args>(args)...);
                 return *existing;
             }
             T& result = storage.Emplace(e.GetIndex(), std::forward<Args>(args)...);
@@ -907,6 +908,12 @@ public:
     }
 
 private:
+    [[noreturn]] static void ThrowUnregistered(const char* name) {
+        throw EkitException("ekit: component '" + std::string(name) +
+                            "' is not registered in this World. Call world.RegisterComponent<" +
+                            name + ">() first.");
+    }
+
     // Internal only: callers have already validated the ID and storage kind.
     template<typename T>
     ComponentStorage<T>& SparseStorageAt(ComponentTypeId id) {
@@ -918,17 +925,17 @@ private:
         return *static_cast<const ComponentStorage<T>*>(sparse_storages_[id].get());
     }
 
-    template<typename T>
-    ComponentTypeId RegisterComponentImpl(StorageKind kind) {
-        static_assert(IsComponent<T>::value,
+    template<typename T, StorageKind Kind>
+    ComponentTypeId RegisterComponentImpl() {
+        static_assert(IsComponent<std::remove_const_t<T>>::value,
                       "ekit: T is not declared as a component. Add 'EKIT_COMPONENT(T)' after "
                       "declaring T, or specialize ekit::IsComponent<T>.");
-        static_assert(std::is_default_constructible_v<T>,
-                      "ekit: component types must be default constructible.");
+
 
         // Atomic compare-and-swap on the global slot: independent Worlds can
         // safely register the same component type concurrently and end up
         // with the same id.
+        static_assert(std::is_same_v<T, std::remove_cvref_t<T>>, "ekit: register the unqualified component type.");
         auto& slot = detail::ComponentTypeIdSlot<T>();
         ComponentTypeId id = slot.load(std::memory_order_acquire);
         if (id == kInvalidComponentTypeId) {
@@ -941,28 +948,28 @@ private:
                 id = expected; // another thread registered T first
             }
         }
-        if (static_cast<std::size_t>(id) >= component_infos_.size()) {
+        if (id >= component_kinds_.size()) {
             component_infos_.resize(static_cast<std::size_t>(id) + 1);
-            component_kinds_.resize(static_cast<std::size_t>(id) + 1);
+            component_kinds_.resize(static_cast<std::size_t>(id) + 1, StorageKind::Unregistered);
         }
-        if (component_infos_[id].size != 0 && component_kinds_[id] != kind) {
+        if (component_kinds_[id] == Kind) {
+            return id;
+        }
+        if (component_kinds_[id] != StorageKind::Unregistered) {
             throw EkitException("ekit: component already registered with a different storage kind.");
         }
-        if (component_infos_[id].size == 0) {
-            component_infos_[id] = ComponentInfo{sizeof(T), alignof(T), ComponentNameOf<T>()};
-            component_kinds_[id] = kind;
-            ++storage_count_;
-            ++storage_version_;
-        }
-        if (kind == StorageKind::Sparse) {
+        if constexpr (Kind == StorageKind::Sparse) {
             if (static_cast<std::size_t>(id) >= sparse_storages_.size()) {
                 sparse_storages_.resize(static_cast<std::size_t>(id) + 1);
             }
-            if (!sparse_storages_[id]) {
-                sparse_storages_[id] = std::make_unique<ComponentStorage<T>>();
-            }
+            auto storage = std::make_unique<ComponentStorage<T>>();
             GrowSparseMask(static_cast<std::size_t>(id) / 64 + 1);
+            sparse_storages_[id] = std::move(storage);
         }
+        component_infos_[id] = ComponentInfo{sizeof(T), alignof(T), ComponentNameOf<T>()};
+        component_kinds_[id] = Kind;
+        ++storage_count_;
+        ++storage_version_;
         return id;
     }
 
@@ -1157,7 +1164,7 @@ private:
 
     std::uint64_t world_id_ = detail::NextWorldId().fetch_add(1, std::memory_order_relaxed);
     std::vector<ComponentInfo> component_infos_{ComponentInfo{}};
-    std::vector<StorageKind> component_kinds_{StorageKind::Dense};
+    std::vector<StorageKind> component_kinds_{StorageKind::Unregistered};
     std::size_t storage_count_ = 0;
     std::size_t storage_version_ = 0;
 

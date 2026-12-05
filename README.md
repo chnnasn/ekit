@@ -396,7 +396,7 @@ examples/
 
 Dense components must be trivially copyable. Register components containing
 `std::string`, containers, or resource owners with `RegisterSparseComponent<T>()`.
-Sparse components are default constructible, move assignable, and not over-aligned.
+Sparse components must be move assignable for swap removal. Their constructor arguments are supplied at insertion.
 Sparse storage uses paged storage: appending preserves existing component references.
 Swap-and-pop removal invalidates references to the removed component and the last
 component moved into its slot; clearing or destroying the world invalidates all
