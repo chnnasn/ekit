@@ -155,6 +155,9 @@ world.Query<Position, Velocity>()
   sub.Unsubscribe();
   ```
 
+并发系统应各自创建查询对象。不同查询共享 World 的查询计划，每个对象维护自己的绑定和谓词。
+通过 const World 查询时，组件引用和可选组件指针均为只读。
+
 ## 集成
 
 仅包含头文件、零运行时依赖：

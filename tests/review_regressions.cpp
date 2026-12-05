@@ -2,13 +2,18 @@
 #include "test_framework.hpp"
 
 #include <atomic>
+#include <limits>
+#include <memory>
 
 namespace {
+struct Position { int x; EKIT_COMPONENT(Position); };
+struct Tag { EKIT_COMPONENT(Tag); };
 struct Resource {
     explicit Resource(int n) : value(n) {}
     int value;
     EKIT_COMPONENT(Resource);
 };
+constexpr auto MaxBatch = (std::numeric_limits<std::size_t>::max)();
 static_assert(ekit::Entity::Null.RawValue() == 0);
 
 TEST(clear_all_preserves_dead_and_live_generations) {
@@ -30,6 +35,85 @@ TEST(clear_all_preserves_dead_and_live_generations) {
     CHECK(world.Find("named") == ekit::Entity::Null);
 }
 
+TEST(const_queries_sparse_dense_optional_and_move_only_where) {
+    ekit::World world;
+    world.RegisterComponent<Position>();
+    world.RegisterSparseComponent<Resource>();
+    world.RegisterComponent<Tag>();
+    auto e = world.Create();
+    world.Add<Position>(e, 6);
+    world.Set<Resource>(e, 1);
+    world.Set<Resource>(e, 9);
+    const auto& view = std::as_const(world);
+    view.Query<Resource>().With<Position>().Optional<Tag>().ForEach(
+        [](auto& resource, auto& p, auto* tag) {
+            static_assert(std::is_same_v<decltype(resource), const Resource&>);
+            static_assert(std::is_same_v<decltype(p), const Position&>);
+            static_assert(std::is_same_v<decltype(tag), const Tag*>);
+            CHECK(resource.value == 9 && p.x == 6 && !tag);
+        });
+    CHECK(view.Count<Resource>() == 1);
+    view.ForEach<Resource>([](auto& resource) { CHECK(resource.value == 9); });
+    CHECK(&world.Get<const Resource>(e) == &view.Get<Resource>(e));
+    auto q = world.Query<const Resource>().Where(
+        [threshold = std::make_unique<int>(5)](const Resource& r) { return r.value > *threshold; });
+    CHECK(std::move(q).Where([](const Resource&) { return true; }).Count() == 1);
+}
+
+TEST(batch_boundaries_and_cached_optional_columns) {
+    ekit::World world;
+    world.RegisterComponents<Position, Tag>();
+    ekit::ThreadPool pool(2);
+    auto q = std::as_const(world).Query<Position>().Optional<Tag>();
+    int visited = 0, tagged = 0;
+    auto batch = [&](const ekit::EntityId*, const Position*, const Tag* tags, std::size_t n) {
+        visited += static_cast<int>(n);
+        if (tags) tagged += static_cast<int>(n);
+    };
+    CHECK_THROWS_AS(q.ForEachBatch(batch, 0), ekit::EkitException);
+    CHECK_THROWS_AS(q.ForEachBatchParallel(pool, batch, 0), ekit::EkitException);
+    for (int i = 0; i < 7; ++i) {
+        auto e = world.Create();
+        world.Add<Position>(e, i);
+        if (i % 2) world.Add<Tag>(e);
+    }
+    q.ForEachBatch(batch, 2);
+    q.ForEachBatchParallel(pool, batch, MaxBatch);
+    CHECK(visited == 14 && tagged == 6);
+
+    ekit::ScratchSoa<int> stream;
+    auto sum = [&](const int* values, std::size_t n) { CHECK(n == 2 && values[1] == 8); };
+    std::as_const(stream).ForEachBatch(sum);
+    CHECK(stream.Empty());
+    CHECK_THROWS_AS(stream.ForEachBatchParallel(pool, sum, 0), ekit::EkitException);
+    stream.Append(4);
+    stream.Append(8);
+    std::as_const(stream).ForEachBatchParallel(pool, sum, MaxBatch);
+}
+
+TEST(parallel_ranges_cover_small_archetypes_once) {
+    ekit::World world;
+    world.RegisterComponents<Position, Tag>();
+    world.RegisterSparseComponent<Resource>();
+    // Each dense archetype is below the per-job threshold for four workers.
+    for (int i = 0; i < 320; ++i) {
+        const auto e = world.Create();
+        world.Add<Position>(e, 0);
+        if (i % 2) world.Add<Tag>(e);
+        if (i % 3 == 0) world.Add<Resource>(e, 2);
+    }
+    ekit::ThreadPool pool(4);
+    world.Query<Position>().ForEachParallel(pool, [](Position& p) { ++p.x; });
+    world.Query<Position>().Optional<Resource>().ForEachParallel(pool, [](Position& p, Resource* r) {
+        p.x += r ? r->value : 0;
+    });
+    std::size_t seen = 0;
+    world.ForEach<Position>([&](ekit::Entity e, const Position& p) {
+        CHECK(p.x == (world.Has<Resource>(e) ? 3 : 1));
+        ++seen;
+    });
+    CHECK(seen == 320);
+}
 TEST(zero_thread_pool_drains_after_rejected_submission) {
     struct RefuseCopy {
         RefuseCopy() = default;

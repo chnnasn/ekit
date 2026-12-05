@@ -70,7 +70,7 @@ template<typename List>
 struct AllComponents;
 template<typename... Ts>
 struct AllComponents<TypeList<Ts...>>
-    : std::bool_constant<(IsComponent<Ts>::value && ...)> {};
+    : std::bool_constant<(IsComponent<std::remove_const_t<Ts>>::value && ...)> {};
 
 template<typename WorldT, typename List>
 struct ResolveIdsInto;
@@ -112,7 +112,8 @@ inline bool ArchetypeContainsAny(const Archetype& a, std::span<const ComponentTy
 // Cache stable storage objects and column indices, never relocatable column data.
 template<typename T>
 struct ComponentBinding {
-    ComponentStorage<T>* sparse = nullptr;
+    using Storage = ComponentStorage<std::remove_const_t<T>>;
+    std::conditional_t<std::is_const_v<T>, const Storage, Storage>* sparse = nullptr;
     // Points into the World's shared query cache; the owning Query keeps the
     // cache snapshot alive for as long as it uses this binding.
     const std::vector<std::int16_t>* columns = nullptr;
@@ -170,7 +171,7 @@ struct BoundComponents<TypeList<Ts...>> {
 
     template<typename T, typename Driver>
     static T* SparsePointer(const ComponentBinding<T>& b, EntityId index, std::size_t row) {
-        if constexpr (std::is_same_v<T, Driver>) return &b.sparse->ComponentAt(row);
+        if constexpr (std::is_same_v<std::remove_const_t<T>, Driver>) return &b.sparse->ComponentAt(row);
         else return b.sparse->TryGet(index);
     }
 
@@ -220,19 +221,13 @@ decltype(auto) InvokeBound(F& f, Entity e, const std::tuple<Reqs*...>& req,
 }
 
 // Invokes a dense-only batch callable with raw SoA component pointers.
-template<typename F, typename... Reqs, typename... Opts>
-void InvokeBatch(F& f, Archetype& a, std::size_t base, std::size_t count,
-                 TypeList<Reqs...>, TypeList<Opts...>) {
-    auto req_ptrs = std::tuple<Reqs*...>(
-        a.Column<Reqs>(static_cast<std::size_t>(a.ColumnIndex(ComponentTypeIdOf<Reqs>()))) + base...);
-    auto opt_ptrs = std::tuple<Opts*...>(
-        (a.ColumnIndex(ComponentTypeIdOf<Opts>()) >= 0
-             ? a.Column<Opts>(static_cast<std::size_t>(a.ColumnIndex(ComponentTypeIdOf<Opts>()))) + base
-             : nullptr)...);
-
-    if constexpr (std::is_invocable_v<F&, EntityId*, Reqs*..., Opts*..., std::size_t>) {
-        auto args = std::tuple_cat(std::make_tuple(a.entities.data() + base),
-                                   req_ptrs, opt_ptrs, std::make_tuple(count));
+template<typename F, typename Id, typename... Reqs, typename... Opts>
+void InvokeBatch(F& f, Id* entities, std::size_t base, std::size_t count,
+                 const std::tuple<Reqs*...>& required, const std::tuple<Opts*...>& optional) {
+    auto req_ptrs = BoundComponents<TypeList<Reqs...>>::template DenseAt<false>(required, base);
+    auto opt_ptrs = BoundComponents<TypeList<Opts...>>::template DenseAt<true>(optional, base);
+    if constexpr (std::is_invocable_v<F&, Id*, Reqs*..., Opts*..., std::size_t>) {
+        auto args = std::tuple_cat(std::make_tuple(entities + base), req_ptrs, opt_ptrs, std::make_tuple(count));
         std::apply(f, args);
     } else if constexpr (std::is_invocable_v<F&, Reqs*..., Opts*..., std::size_t>) {
         auto args = std::tuple_cat(req_ptrs, opt_ptrs, std::make_tuple(count));
@@ -262,44 +257,45 @@ class Query {
                   "ekit: Query requires at least one component type. "
                   "Use world.Query<Position, Velocity>() or add With<T>() to a non-empty query.");
 
+    template<typename T>
+    using Access = std::conditional_t<std::is_const_v<WorldT>, const T, T>;
+
 public:
     explicit Query(WorldT& world)
         : world_(&world) {}
 
     template<typename F>
-    auto Where(F&& pred) const
-        -> Query<WorldT, detail::AndPredicate<PredicateT, std::decay_t<F>>,
-                 RequiredList, OptionalList, ExcludedList> {
-        using NewPredicate = detail::AndPredicate<PredicateT, std::decay_t<F>>;
-        PredicateT previous = [&] {
-            if constexpr (std::is_copy_constructible_v<PredicateT>) {
-                return predicate_;
-            } else {
-                return std::move(predicate_);
-            }
-        }();
-        return Query<WorldT, NewPredicate, RequiredList, OptionalList, ExcludedList>(
-            *world_, NewPredicate{std::move(previous), std::forward<F>(pred)});
+    auto Where(F&& pred) const & requires std::is_copy_constructible_v<PredicateT> {
+        using Next = detail::AndPredicate<PredicateT, std::decay_t<F>>;
+        return Query<WorldT, Next, RequiredList, OptionalList, ExcludedList>(
+            *world_, Next{predicate_, std::forward<F>(pred)});
+    }
+
+    template<typename F>
+    auto Where(F&& pred) && {
+        using Next = detail::AndPredicate<PredicateT, std::decay_t<F>>;
+        return Query<WorldT, Next, RequiredList, OptionalList, ExcludedList>(
+            *world_, Next{std::move(predicate_), std::forward<F>(pred)});
     }
 
     template<typename... Ts>
-    auto With() const -> Query<WorldT, PredicateT, detail::TypeListCat_t<RequiredList, TypeList<Ts...>>,
+    auto With() const -> Query<WorldT, PredicateT, detail::TypeListCat_t<RequiredList, TypeList<Access<Ts>...>>,
                                OptionalList, ExcludedList> {
-        using NewRequired = detail::TypeListCat_t<RequiredList, TypeList<Ts...>>;
+        using NewRequired = detail::TypeListCat_t<RequiredList, TypeList<Access<Ts>...>>;
         return Query<WorldT, PredicateT, NewRequired, OptionalList, ExcludedList>(*world_, predicate_);
     }
 
     template<typename... Ts>
     auto Without() const -> Query<WorldT, PredicateT, RequiredList, OptionalList,
-                                  detail::TypeListCat_t<ExcludedList, TypeList<Ts...>>> {
-        using NewExcluded = detail::TypeListCat_t<ExcludedList, TypeList<Ts...>>;
+                                  detail::TypeListCat_t<ExcludedList, TypeList<Access<Ts>...>>> {
+        using NewExcluded = detail::TypeListCat_t<ExcludedList, TypeList<Access<Ts>...>>;
         return Query<WorldT, PredicateT, RequiredList, OptionalList, NewExcluded>(*world_, predicate_);
     }
 
     template<typename... Ts>
     auto Optional() const -> Query<WorldT, PredicateT, RequiredList,
-                                   detail::TypeListCat_t<OptionalList, TypeList<Ts...>>, ExcludedList> {
-        using NewOptional = detail::TypeListCat_t<OptionalList, TypeList<Ts...>>;
+                                   detail::TypeListCat_t<OptionalList, TypeList<Access<Ts>...>>, ExcludedList> {
+        using NewOptional = detail::TypeListCat_t<OptionalList, TypeList<Access<Ts>...>>;
         return Query<WorldT, PredicateT, RequiredList, NewOptional, ExcludedList>(*world_, predicate_);
     }
 
@@ -323,13 +319,17 @@ public:
         return count;
     }
 
-    template<bool Sparse, typename Visitor>
+    template<typename Visitor>
     void Visit(Visitor&& visit) const {
         Execute(nullptr, [&](Entity e, const auto&, const auto&) {
             const auto index = e.GetIndex();
-            visit(e, *world_->Archetypes()[world_->EntityArchetype(index)], world_->EntityRow(index));
+            Access<Archetype>& a = *world_->Archetypes()[world_->EntityArchetype(index)];
+            visit(e, a, world_->EntityRow(index));
         });
     }
+
+    template<bool, typename Visitor>
+    void Visit(Visitor&& visit) const { Visit(std::forward<Visitor>(visit)); }
 
     template<typename F>
     void ForEach(F&& func) const {
@@ -358,6 +358,7 @@ public:
                       "ekit: ForEachBatch does not evaluate Where(...) predicates and would "
                       "silently drop them. Filter inside the batch callback, or use ForEach / "
                       "ForEachParallel for per-entity filtering.");
+        detail::CheckBatchSize(batch_size);
         RequireAllDense();
         Prepare();
 
@@ -365,9 +366,13 @@ public:
             if (!(*matches_)[aid]) continue;
             Archetype& a = *world_->Archetypes()[aid];
             const std::size_t n = a.RowCount();
-            for (std::size_t base = 0; base < n; base += batch_size) {
+            const auto required = required_.DenseColumns(a, aid);
+            const auto optional = optional_.DenseColumns(a, aid);
+            Access<EntityId>* entities = a.entities.data();
+            for (std::size_t base = 0; base < n;) {
                 const std::size_t count = (std::min)(batch_size, n - base);
-                detail::InvokeBatch(func, a, base, count, RequiredList{}, OptionalList{});
+                detail::InvokeBatch(func, entities, base, count, required, optional);
+                base += count;
             }
         }
     }
@@ -378,6 +383,7 @@ public:
                       "ekit: ForEachBatchParallel does not evaluate Where(...) predicates and "
                       "would silently drop them. Filter inside the batch callback, or use "
                       "ForEachParallel for per-entity filtering.");
+        detail::CheckBatchSize(batch_size);
         RequireAllDense();
         Prepare();
 
@@ -385,12 +391,15 @@ public:
             if (!(*matches_)[aid]) continue;
             Archetype& a = *world_->Archetypes()[aid];
             const std::size_t n = a.RowCount();
-            const std::size_t num_batches = (n + batch_size - 1) / batch_size;
+            const auto required = required_.DenseColumns(a, aid);
+            const auto optional = optional_.DenseColumns(a, aid);
+            Access<EntityId>* entities = a.entities.data();
+            const std::size_t num_batches = n / batch_size + (n % batch_size != 0);
             detail::ParallelFor(pool, num_batches, [&](std::size_t b0, std::size_t b1) {
                 for (std::size_t bi = b0; bi < b1; ++bi) {
                     const std::size_t base = bi * batch_size;
                     const std::size_t count = (std::min)(batch_size, n - base);
-                    detail::InvokeBatch(func, a, base, count, RequiredList{}, OptionalList{});
+                    detail::InvokeBatch(func, entities, base, count, required, optional);
                 }
             });
         }
@@ -412,7 +421,7 @@ private:
         if (cache_ && cache_->version == world_->StorageVersion()) {
             return;
         }
-        cache_ = world_->AcquireQueryCache();
+        auto cache = world_->AcquireQueryCache();
 
         constexpr std::size_t kReq = detail::TypeListSize<RequiredList>::value;
         constexpr std::size_t kOpt = detail::TypeListSize<OptionalList>::value;
@@ -455,9 +464,9 @@ private:
         has_sparse_ = has_sparse;
         all_sparse_ = all_sparse;
 
-        required_.Bind(world_, *cache_);
-        optional_.Bind(world_, *cache_);
-        excluded_.Bind(world_, *cache_);
+        required_.Bind(world_, *cache);
+        optional_.Bind(world_, *cache);
+        excluded_.Bind(world_, *cache);
         // Canonicalize dense filter signatures so Query<A, B> and Query<B, A>
         // share the same cached plan in World::QueryCache.
         if constexpr (kReq > 1) {
@@ -474,10 +483,11 @@ private:
                     std::unique(dense_exc.begin(), dense_exc.begin() + exc_dense) - dense_exc.begin());
             }
         }
-        matches_ = &cache_->Matches(
+        matches_ = &cache->Matches(
             std::span<const ComponentTypeId>(dense_req.data(), req_dense),
             std::span<const ComponentTypeId>(dense_exc.data(), exc_dense),
             world_->Archetypes());
+        cache_ = std::move(cache);
     }
 
     template<typename Required, typename Optional, typename Visitor>
@@ -487,6 +497,44 @@ private:
             if (!detail::InvokeBound(predicate_, e, req, opt)) return;
         }
         visit(e, req, opt);
+    }
+
+    template<typename F>
+    void ForEachArchetypeRange(ThreadPool* pool, F&& process) const {
+        // One logical range across all archetypes lets small tables share a
+        // parallel job. The common single-table path allocates no range table.
+        struct Range { std::size_t end, aid; };
+        std::vector<Range> ranges;
+        std::size_t first = 0, total = 0;
+        for (std::size_t aid = 0; aid < matches_->size(); ++aid) {
+            if (!(*matches_)[aid]) continue;
+            const auto rows = world_->Archetypes()[aid]->RowCount();
+            if (!rows) continue;
+            if (!pool || pool->ThreadCount() <= 1) {
+                process(aid, 0, rows);
+                continue;
+            }
+            if (total == 0) first = aid;
+            else if (ranges.empty()) ranges.push_back({total, first});
+            total += rows;
+            if (!ranges.empty()) ranges.push_back({total, aid});
+        }
+        if (total == 0) return;
+        detail::ParallelFor(*pool, total, [&](std::size_t begin, std::size_t end) {
+            if (ranges.empty()) {
+                process(first, begin, end);
+                return;
+            }
+            auto it = std::upper_bound(ranges.begin(), ranges.end(), begin,
+                [](std::size_t row, const Range& range) { return row < range.end; });
+            while (begin < end) {
+                const auto offset = it == ranges.begin() ? 0 : (it - 1)->end;
+                const auto stop = (std::min)(end, it->end);
+                process(it->aid, begin - offset, stop - offset);
+                begin = stop;
+                ++it;
+            }
+        });
     }
 
     template<typename Visitor>
@@ -503,22 +551,22 @@ private:
         };
         if (!has_sparse_) {
             // Dense membership is already known from the archetype signature.
-            for (std::size_t aid = 0; aid < matches_->size(); ++aid) {
-                if (!(*matches_)[aid]) continue;
+            ForEachArchetypeRange(pool, [&](std::size_t aid, std::size_t begin, std::size_t end) {
                 auto& a = *world_->Archetypes()[aid];
                 const auto req_bases = required_.DenseColumns(a, aid);
                 const auto opt_bases = optional_.DenseColumns(a, aid);
-                run(a.RowCount(), [&](std::size_t row) {
+                for (auto row = begin; row < end; ++row) {
                     auto req = required_.template DenseAt<false>(req_bases, row);
                     auto opt = optional_.template DenseAt<true>(opt_bases, row);
                     Emit(a.entities[row], req, opt, visit);
-                });
-            }
+                }
+            });
             return;
         }
         if (all_sparse_) {
             // Dispatch once by driver type: its own component needs no sparse lookup.
-            required_.DispatchSmallest([&]<typename T>(ComponentStorage<T>& driver) {
+            required_.DispatchSmallest([&](auto& driver) {
+                using T = typename std::remove_cvref_t<decltype(driver)>::ValueType;
                 const auto& entities = driver.Entities();
                 run(entities.size(), [&](std::size_t row) {
                     const auto index = entities[row];
@@ -549,11 +597,10 @@ private:
                 row_visit(index, world_->EntityArchetype(index), world_->EntityRow(index));
             });
         } else {
-            for (std::size_t aid = 0; aid < matches_->size(); ++aid) {
-                if (!(*matches_)[aid]) continue;
+            ForEachArchetypeRange(pool, [&](std::size_t aid, std::size_t begin, std::size_t end) {
                 auto& a = *world_->Archetypes()[aid];
-                run(a.RowCount(), [&](std::size_t row) { row_visit(a.entities[row], aid, row); });
-            }
+                for (auto row = begin; row < end; ++row) row_visit(a.entities[row], aid, row);
+            });
         }
     }
 

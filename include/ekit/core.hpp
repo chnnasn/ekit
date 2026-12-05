@@ -84,6 +84,10 @@ template<typename... Ts>
 struct TypeListSize<TypeList<Ts...>>
     : std::integral_constant<std::size_t, sizeof...(Ts)> {};
 
+inline void CheckBatchSize(std::size_t size) {
+    if (size == 0) throw EkitException("ekit: batch_size must be greater than zero.");
+}
+
 inline constexpr std::size_t kNpos = static_cast<std::size_t>(-1);
 
 // Process-wide, monotonically increasing type id. Used for events and other

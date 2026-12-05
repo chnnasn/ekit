@@ -84,7 +84,7 @@ std::atomic<ComponentTypeId>& ComponentTypeIdSlot() {
 // Atomic and safe to call from any thread; registration is idempotent.
 template<typename T>
 inline ComponentTypeId ComponentTypeIdOf() noexcept {
-    return detail::ComponentTypeIdSlot<T>().load(std::memory_order_acquire);
+    return detail::ComponentTypeIdSlot<std::remove_const_t<T>>().load(std::memory_order_acquire);
 }
 
 // Declares T as an ekit component. Place INSIDE the struct body:
@@ -460,6 +460,8 @@ private:
 template<typename T>
 class ComponentStorage final : public IComponentStorage {
 public:
+    using ValueType = T;
+
     std::size_t Size() const override {
         return components_.Size();
     }

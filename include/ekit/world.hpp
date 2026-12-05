@@ -258,7 +258,7 @@ public:
 
     template<typename T>
     ComponentTypeId GetComponentTypeId() const {
-        static_assert(IsComponent<T>::value,
+        static_assert(IsComponent<std::remove_const_t<T>>::value,
                       "ekit: T is not declared as a component. Add 'EKIT_COMPONENT(T)'.");
         const auto id = ComponentTypeIdOf<T>();
         if (id >= component_kinds_.size() || component_kinds_[id] == StorageKind::Unregistered) {
@@ -684,6 +684,12 @@ public:
                            TypeList<>>(*this);
     }
 
+    template<typename... Ts>
+    auto Query() const {
+        return ekit::Query<const World, detail::EmptyPredicate, TypeList<const Ts...>,
+                           TypeList<>, TypeList<>>(*this);
+    }
+
     // =====================================================================
     // C#-style shortcuts
     // ---------------------------------------------------------------------
@@ -698,6 +704,11 @@ public:
     // (optional Entity handle first). Equivalent to Query<Ts...>().ForEach(fn).
     template<typename... Ts, typename F>
     void ForEach(F&& func) {
+        Query<Ts...>().ForEach(std::forward<F>(func));
+    }
+
+    template<typename... Ts, typename F>
+    void ForEach(F&& func) const {
         Query<Ts...>().ForEach(std::forward<F>(func));
     }
 
@@ -722,7 +733,7 @@ public:
 
     // Number of entities that have all of Ts....
     template<typename... Ts>
-    std::size_t Count() {
+    std::size_t Count() const {
         return Query<Ts...>().Count();
     }
 
@@ -931,14 +942,16 @@ public:
 
     // Typed access to a sparse component storage (used by queries).
     template<typename T>
-    ComponentStorage<T>& GetSparseStorage() {
+    auto& GetSparseStorage() {
         const auto id = GetComponentTypeId<T>();
+        if (!IsSparseId(id)) throw EkitException("ekit: GetSparseStorage requires a sparse component.");
         return SparseStorageAt<T>(id);
     }
 
     template<typename T>
-    const ComponentStorage<T>& GetSparseStorage() const {
+    const auto& GetSparseStorage() const {
         const auto id = GetComponentTypeId<T>();
+        if (!IsSparseId(id)) throw EkitException("ekit: GetSparseStorage requires a sparse component.");
         return SparseStorageAt<T>(id);
     }
 
@@ -951,13 +964,15 @@ private:
 
     // Internal only: callers have already validated the ID and storage kind.
     template<typename T>
-    ComponentStorage<T>& SparseStorageAt(ComponentTypeId id) {
-        return *static_cast<ComponentStorage<T>*>(sparse_storages_[id].get());
+    auto& SparseStorageAt(ComponentTypeId id) {
+        using Storage = ComponentStorage<std::remove_const_t<T>>;
+        using Qualified = std::conditional_t<std::is_const_v<T>, const Storage, Storage>;
+        return *static_cast<Qualified*>(sparse_storages_[id].get());
     }
 
     template<typename T>
-    const ComponentStorage<T>& SparseStorageAt(ComponentTypeId id) const {
-        return *static_cast<const ComponentStorage<T>*>(sparse_storages_[id].get());
+    const auto& SparseStorageAt(ComponentTypeId id) const {
+        return *static_cast<const ComponentStorage<std::remove_const_t<T>>*>(sparse_storages_[id].get());
     }
 
     template<typename T, StorageKind Kind>

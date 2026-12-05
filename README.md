@@ -180,6 +180,10 @@ A runnable tour of the ergonomic surface lives in
   sub.Unsubscribe();
   ```
 
+Each concurrent caller should build its own query object. Queries share World-level plans,
+but each query maintains its own bindings and predicate. A const World supplies read-only
+component references and optional pointers.
+
 ## Integration
 
 Header-only, zero runtime dependencies:

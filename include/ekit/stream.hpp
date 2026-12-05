@@ -37,6 +37,8 @@ public:
         return size_;
     }
 
+    bool Empty() const { return size_ == 0; }
+
     // Drops all records but keeps the allocated capacity.
     void Clear() {
         size_ = 0;
@@ -55,7 +57,15 @@ public:
     void Append(const Args&... values) {
         static_assert(sizeof...(Args) == sizeof...(Ts),
                       "ekit::ScratchSoa::Append argument count must match the number of columns.");
-        AppendImpl(std::index_sequence_for<Ts...>{}, std::tie(values...));
+        try {
+            AppendImpl(std::index_sequence_for<Ts...>{}, std::tie(values...));
+        } catch (...) {
+            std::apply([&](auto&... cols) {
+                auto rollback = [&](auto& col) { if (col.size() > size_) col.pop_back(); };
+                (rollback(cols), ...);
+            }, columns_);
+            throw;
+        }
         ++size_;
     }
 
@@ -63,28 +73,43 @@ public:
     //   fn(Ts*..., std::size_t count)
     template<typename F>
     void ForEachBatch(F&& fn) {
-        BatchImpl(fn, std::index_sequence_for<Ts...>{});
+        if (size_) std::apply([&](auto&... cols) { fn(cols.data()..., size_); }, columns_);
+    }
+
+    template<typename F>
+    void ForEachBatch(F&& fn) const {
+        if (size_) std::apply([&](const auto&... cols) { fn(cols.data()..., size_); }, columns_);
     }
 
     // Parallel batch consumption: collected rows are processed in fixed
     // batches across the supplied thread pool.
     template<typename F>
     void ForEachBatchParallel(ThreadPool& pool, F&& fn, std::size_t batch_size = 256) {
-        const std::size_t n = size_;
-        if (n == 0) {
-            return;
-        }
-        const std::size_t num_batches = (n + batch_size - 1) / batch_size;
-        detail::ParallelFor(pool, num_batches, [&](std::size_t b0, std::size_t b1) {
-            for (std::size_t bi = b0; bi < b1; ++bi) {
-                const std::size_t base = bi * batch_size;
-                const std::size_t count = (std::min)(batch_size, n - base);
-                BatchRangeImpl(fn, base, count, std::index_sequence_for<Ts...>{});
-            }
-        });
+        BatchParallel(*this, pool, fn, batch_size);
+    }
+
+    template<typename F>
+    void ForEachBatchParallel(ThreadPool& pool, F&& fn, std::size_t batch_size = 256) const {
+        BatchParallel(*this, pool, fn, batch_size);
     }
 
 private:
+    template<typename Self, typename F>
+    static void BatchParallel(Self& self, ThreadPool& pool, F& fn, std::size_t batch_size) {
+        detail::CheckBatchSize(batch_size);
+        const std::size_t n = self.size_;
+        if (!n) return;
+        const std::size_t batches = 1 + (n - 1) / batch_size;
+        std::apply([&](auto&... cols) {
+            detail::ParallelFor(pool, batches, [&](std::size_t begin, std::size_t end) {
+                for (auto i = begin; i < end; ++i) {
+                    const auto base = i * batch_size;
+                    fn((cols.data() + base)..., (std::min)(batch_size, n - base));
+                }
+            });
+        }, self.columns_);
+    }
+
     template<std::size_t... I>
     void ClearImpl(std::index_sequence<I...>) {
         (std::get<I>(columns_).clear(), ...);
@@ -104,20 +129,7 @@ private:
     void Write(const A& value) {
         using T = std::tuple_element_t<I, std::tuple<Ts...>>;
         auto& col = std::get<I>(columns_);
-        if (size_ >= col.size()) {
-            col.resize(size_ + 1);
-        }
-        col[size_] = static_cast<T>(value);
-    }
-
-    template<typename F, std::size_t... I>
-    void BatchImpl(F& fn, std::index_sequence<I...>) {
-        fn(std::get<I>(columns_).data()..., size_);
-    }
-
-    template<typename F, std::size_t... I>
-    void BatchRangeImpl(F& fn, std::size_t base, std::size_t count, std::index_sequence<I...>) {
-        fn((std::get<I>(columns_).data() + base)..., count);
+        col.push_back(static_cast<T>(value));
     }
 
     std::tuple<std::vector<Ts>...> columns_;
