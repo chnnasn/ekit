@@ -542,6 +542,7 @@ struct GravitySystem {
 };
 
 struct HealthBoostSystem {
+    using Writes = ekit::TypeList<Health>;
     void Execute(ekit::World& world) {
         world.ForEachEntity([&](ekit::Entity e) {
             if (Health* h = world.TryGet<Health>(e)) {
@@ -729,6 +730,17 @@ TEST(manual_component_registration) {
     CHECK_EQ(world.Get<ManualComponent>(e).value, 3.5f);
     CHECK(world.GetComponentTypeId<ManualComponent>() != ekit::kInvalidComponentTypeId);
     CHECK(std::string_view(ekit::ComponentNameOf<ManualComponent>()) == "ManualComponent");
+
+    struct Reader {
+        using Reads = ekit::TypeList<const ManualComponent>;
+        ekit::Entity entity;
+        float& observed;
+        void Execute(ekit::World& w) { observed = w.Get<const ManualComponent>(entity).value; }
+    };
+    float observed = 0.f;
+    ekit::Scheduler scheduler(1);
+    scheduler.AddSystem(Reader{e, observed}).Run(world);
+    CHECK_EQ(observed, 3.5f);
 }
 
 // ---------------------------------------------------------------------------
@@ -1024,6 +1036,7 @@ TEST(regression_event_unsubscribe_self_during_emit) {
 // A system throwing inside a parallel scheduler run must not poison the thread
 // pool: the error is rethrown, and the scheduler can be run again afterwards.
 struct ThrowingSystem {
+    using Reads = ekit::TypeList<>;
     std::atomic<int>* calls;
     void Execute(ekit::World&) {
         calls->fetch_add(1);
@@ -1031,6 +1044,7 @@ struct ThrowingSystem {
     }
 };
 struct CountingSystem {
+    using Reads = ekit::TypeList<>;
     std::atomic<int>* calls;
     void Execute(ekit::World&) { calls->fetch_add(1); }
 };

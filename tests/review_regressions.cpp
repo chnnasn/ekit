@@ -91,6 +91,17 @@ TEST(batch_boundaries_and_cached_optional_columns) {
     std::as_const(stream).ForEachBatchParallel(pool, sum, MaxBatch);
 }
 
+struct Update {
+    using Reads = ekit::TypeList<Position>;
+    using Writes = ekit::TypeList<Position>;
+    ekit::Entity e;
+    int digit;
+    void Execute(ekit::World& world) {
+        auto& x = world.Get<Position>(e).x;
+        x = x * 10 + digit;
+    }
+};
+
 TEST(parallel_ranges_cover_small_archetypes_once) {
     ekit::World world;
     world.RegisterComponents<Position, Tag>();
@@ -114,6 +125,28 @@ TEST(parallel_ranges_cover_small_archetypes_once) {
     });
     CHECK(seen == 320);
 }
+struct ReadPosition {
+    using Reads = ekit::TypeList<Position>;
+    ekit::Entity e;
+    int& observed;
+    void Execute(ekit::World& world) { observed = world.Get<Position>(e).x; }
+};
+TEST(scheduler_shared_rmw_and_explicit_read_before_write) {
+    ekit::World world;
+    world.RegisterComponent<Position>();
+    auto e = world.Create();
+    world.Add<Position>(e, 0);
+    for (auto order : {ekit::ScheduleOrder::Dependency, ekit::ScheduleOrder::Registration}) {
+        ekit::Scheduler scheduler(3, order);
+        int observed = -1;
+        world.Set<Position>(e, 0);
+        scheduler.AddSystem(ReadPosition{e, observed}).AddSystem(Update{e, 1}).AddSystem(Update{e, 2});
+        scheduler.Run(world);
+        CHECK(world.Get<Position>(e).x == 12);
+        CHECK(observed == (order == ekit::ScheduleOrder::Dependency ? 12 : 0));
+    }
+}
+
 TEST(zero_thread_pool_drains_after_rejected_submission) {
     struct RefuseCopy {
         RefuseCopy() = default;

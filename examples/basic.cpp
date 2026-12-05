@@ -44,8 +44,9 @@ struct MoveSystem {
     }
 };
 
-// Reads/writes nothing declared; boosts health of tagged entities.
+// Boosts health for entities with a Health component.
 struct HealSystem {
+    using Writes = ekit::TypeList<Health>;
     void Execute(ekit::World& world) {
         world.ForEachEntity([&](ekit::Entity e) {
             if (Health* h = world.TryGet<Health>(e)) {

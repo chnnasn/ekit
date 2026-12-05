@@ -5,8 +5,8 @@
 // their data dependencies with `using Reads = ...` and `using Writes = ...`:
 //
 //   struct MoveSystem {
-//       using Reads  = ekit::TypeList<Position>;
-//       using Writes = ekit::TypeList<Velocity>;
+//       using Reads  = ekit::TypeList<Velocity>;
+//       using Writes = ekit::TypeList<Position>;
 //       void Execute(ekit::World& world) {
 //           world.Query<Position, Velocity>()
 //                .ForEach([](Position& p, Velocity& v) { p.x += v.x; });
@@ -18,7 +18,6 @@
 
 #include "world.hpp"
 
-#include <typeindex>
 #include <vector>
 
 namespace ekit {
@@ -52,6 +51,18 @@ struct SystemWrites<T, std::void_t<typename T::Writes>> {
 };
 template<typename T>
 using SystemWrites_t = typename SystemWrites<T>::type;
+
+template<typename List>
+struct ValidAccessList : std::false_type {};
+template<typename... Ts>
+struct ValidAccessList<TypeList<Ts...>> : AllComponents<TypeList<Ts...>> {};
+
+template<typename T>
+constexpr bool ValidSystemAccess() {
+    return (requires { typename T::Reads; } || requires { typename T::Writes; }) &&
+           !(requires { typename T::Read; } || requires { typename T::Write; }) &&
+           ValidAccessList<SystemReads_t<T>>::value && ValidAccessList<SystemWrites_t<T>>::value;
+}
 
 template<typename List, typename WorldT>
 struct AppendTypeIds;

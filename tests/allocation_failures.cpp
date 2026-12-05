@@ -55,6 +55,60 @@ TEST(create_rolls_back_every_failed_allocation) {
     }
 }
 
+struct Producer {
+    using Writes = ekit::TypeList<Value>;
+    bool& inject;
+    void Execute(ekit::World&) {
+        if (inject) allocations_before_failure = 0;
+    }
+};
+struct Consumer {
+    using Reads = ekit::TypeList<Value>;
+    std::atomic<int>& visits;
+    void Execute(ekit::World&) { ++visits; }
+};
+
+TEST(scheduler_drains_successful_submissions_before_returning) {
+    ekit::World world;
+    world.RegisterComponent<Value>();
+    bool inject = false;
+    std::atomic<int> visits{0};
+    ekit::Scheduler scheduler(2);
+    scheduler.AddSystem(Producer{inject});
+    // Queue growth during successor dispatch will allocate even on libraries
+    // that can store a submitted lambda inline.
+    for (int i = 0; i < 256; ++i) scheduler.AddSystem(Consumer{visits});
+    scheduler.Run(world);
+    inject = true;
+    CHECK_THROWS_AS(scheduler.Run(world), std::bad_alloc);
+    inject = false;
+    visits.store(0);
+    scheduler.Run(world);
+    CHECK(visits == 256);
+}
+
+TEST(scheduler_recovers_from_caller_allocation_failure) {
+    ekit::World world;
+    world.RegisterComponent<Value>();
+    ekit::Scheduler scheduler(2);
+    std::atomic<int> visits{0};
+    for (int i = 0; i < 32; ++i) scheduler.AddSystem(Consumer{visits});
+    scheduler.Run(world); // warm the graph and pool
+    int failures = 0;
+    for (int i = 0; i < 16; ++i) {
+        allocations_before_failure = i;
+        try {
+            scheduler.Run(world);
+        } catch (const std::bad_alloc&) {
+            ++failures;
+        }
+        allocations_before_failure = -1;
+        visits.store(0);
+        scheduler.Run(world);
+        CHECK(visits == 32);
+    }
+    CHECK(failures > 0);
+}
 } // namespace
 
 int main() { return testfw::RunAll(); }

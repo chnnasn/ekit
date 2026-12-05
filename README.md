@@ -167,10 +167,10 @@ A runnable tour of the ergonomic surface lives in
            .AddSystem(MoveSystem{});
   scheduler.Run(world);                   // or RunSingleThreaded(world)
   ```
-  A writer is ordered before every reader of the same component. Two writers of the
-  same component do not form a cycle: they are serialized in registration order.
-  A cycle is only reported when the declared dependencies genuinely contradict
-  each other (e.g. A writes X / reads Y while B writes Y / reads X).
+  Declare at least one of `Reads` and `Writes`. Use `Reads = ekit::TypeList<>` for a system with no component access.
+  The default ordering runs producers before consumers. Systems that both update a component
+  run in registration order when their other dependencies permit it. Contradictory dataflow raises an exception.
+  Use `Scheduler(4, ScheduleOrder::Registration)` to order all conflicting accesses by registration.
 - **Event** — `world.Subscribe<T>(handler)` / `world.Emit<T>(args...)`:
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };

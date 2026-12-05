@@ -145,7 +145,9 @@ world.Query<Position, Velocity>()
            .AddSystem(MoveSystem{});
   scheduler.Run(world);                   // 也可以使用 RunSingleThreaded(world)
   ```
-  写入者会排在读取同一组件的读取者之前。两个写入同一组件的系统**不再形成依赖环**：它们按注册顺序串行执行。只有当声明的依赖真正互相矛盾（例如 A 写 X / 读 Y，而 B 写 Y / 读 X）时才会报告依赖环。
+  系统至少声明 `Reads` 或 `Writes` 之一。不访问组件的系统可声明 `using Reads = ekit::TypeList<>`。
+  默认按数据依赖执行，生产者先于消费者。两个系统都更新同一组件时，在其他依赖允许的情况下按注册顺序串行执行。
+  矛盾的数据流会抛出异常。若需要按注册顺序处理所有读写冲突，使用 `Scheduler(4, ScheduleOrder::Registration)`。
 - **事件（Event）**：使用 `world.Subscribe<T>(handler)` / `world.Emit<T>(args...)`：
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };

@@ -33,25 +33,32 @@
 
 namespace ekit {
 
+enum class ScheduleOrder { Dependency, Registration };
+
 class Scheduler {
 public:
     // thread_count == 0 uses std::thread::hardware_concurrency().
-    explicit Scheduler(std::size_t thread_count = 0)
+    explicit Scheduler(std::size_t thread_count = 0, ScheduleOrder order = ScheduleOrder::Dependency)
         : thread_count_(thread_count == 0 ? std::max<std::size_t>(1, std::thread::hardware_concurrency())
-                                          : thread_count) {}
+                                          : thread_count), order_(order) {}
 
     Scheduler(const Scheduler&) = delete;
     Scheduler& operator=(const Scheduler&) = delete;
 
-    // Registers a system (a class with Execute(World&) and optional
+    // Registers a system (a class with Execute(World&) and explicit
     // Reads/Writes declarations). Copies the system into the scheduler.
     template<typename T>
     Scheduler& AddSystem(T&& system) {
-        static_assert(detail::IsSystemLike<std::decay_t<T>>::value,
-                      "ekit: Scheduler::AddSystem requires a system object with an Execute(World&) method.");
-        systems_.push_back(std::make_unique<detail::SystemWrapper<std::decay_t<T>>>(
-            std::forward<T>(system)));
-        graph_dirty_ = true;
+        using System = std::decay_t<T>;
+        constexpr bool valid = detail::IsSystemLike<System>::value &&
+                               detail::ValidSystemAccess<System>();
+        if constexpr (valid) {
+            systems_.push_back(std::make_unique<detail::SystemWrapper<System>>(std::forward<T>(system)));
+            graph_dirty_ = true;
+        } else {
+            static_assert(valid, "ekit: AddSystem requires Execute(World&) and Reads/Writes component TypeLists. "
+                                 "Use TypeList<> for an independent system; check the spelling of Reads and Writes.");
+        }
         return *this;
     }
 
@@ -118,6 +125,19 @@ private:
         return false;
     }
 
+    static bool ProducesFor(const SystemDeps& producer, const SystemDeps& consumer) {
+        auto contains = [](const auto& ids, auto id) {
+            return std::find(ids.begin(), ids.end(), id) != ids.end();
+        };
+        for (auto id : consumer.reads) {
+            if (contains(producer.writes, id) &&
+                !(contains(producer.reads, id) && contains(consumer.writes, id))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Kahn's algorithm: true when the dependency graph has no cycle.
     static bool IsAcyclic(const std::vector<std::vector<bool>>& depends) {
         const std::size_t n = depends.size();
@@ -177,11 +197,15 @@ private:
         std::vector<std::vector<bool>> depends(n, std::vector<bool>(n, false));
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t j = 0; j < n; ++j) {
-                if (i == j) {
-                    continue;
-                }
-                if (Overlaps(deps[i].writes, deps[j].reads)) {
-                    depends[i][j] = true; // i writes something j reads
+                if (i == j) continue;
+                if (order_ == ScheduleOrder::Registration) {
+                    depends[i][j] = i < j && (Overlaps(deps[i].writes, deps[j].reads) ||
+                                               Overlaps(deps[i].reads, deps[j].writes) ||
+                                               Overlaps(deps[i].writes, deps[j].writes));
+                } else {
+                    // A shared read-modify-write is a writer tie, not two
+                    // opposite producer/consumer edges on the same component.
+                    depends[i][j] = ProducesFor(deps[i], deps[j]);
                 }
             }
         }
@@ -199,7 +223,7 @@ private:
         // dropped when it would conflict with the hard dataflow edges.
         for (std::size_t i = 0; i < n; ++i) {
             for (std::size_t j = i + 1; j < n; ++j) {
-                if (!Overlaps(deps[i].writes, deps[j].writes)) {
+                if (order_ == ScheduleOrder::Registration || !Overlaps(deps[i].writes, deps[j].writes)) {
                     continue;
                 }
                 depends[i][j] = true; // i was registered before j
@@ -272,9 +296,6 @@ private:
         for (std::size_t i = 0; i < n; ++i) {
             indegree[i].store(graph.indegree[i], std::memory_order_relaxed);
         }
-        std::size_t remaining = n;
-        std::mutex done_mutex;
-        std::condition_variable done_cv;
         std::mutex error_mutex;
         std::exception_ptr first_error;
 
@@ -299,24 +320,21 @@ private:
                         launch(j);
                     }
                 }
-                // Decrement and notify while holding done_mutex so the waiting
-                // thread cannot observe remaining == 0 and destroy stack-owned
-                // done_mutex / done_cv before notify_all() completes.
-                {
-                    std::lock_guard<std::mutex> lock(done_mutex);
-                    if (--remaining == 0) {
-                        done_cv.notify_all();
-                    }
-                }
             });
         };
 
-        for (std::size_t i : graph.start) {
-            launch(i);
+        std::exception_ptr submit_error;
+        try {
+            for (std::size_t i : graph.start) launch(i);
+        } catch (...) {
+            submit_error = std::current_exception();
         }
-        std::unique_lock<std::mutex> lock(done_mutex);
-        done_cv.wait(lock, [&] { return remaining == 0; });
-
+        // The scheduler owns this pool. Its pending count includes each
+        // running parent until all its successful child submissions finish queuing.
+        pool_->WaitAll();
+        auto worker_error = pool_->TakeError();
+        if (submit_error) std::rethrow_exception(submit_error);
+        if (worker_error) std::rethrow_exception(worker_error);
         if (first_error) {
             std::rethrow_exception(first_error);
         }
@@ -334,6 +352,7 @@ private:
     std::uint64_t cached_world_id_ = 0;
     bool graph_dirty_ = true;
     std::size_t thread_count_;
+    ScheduleOrder order_;
 };
 
 } // namespace ekit
