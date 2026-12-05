@@ -24,7 +24,9 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace ekit {
@@ -32,6 +34,16 @@ namespace ekit {
 class ThreadPool;
 
 namespace detail {
+// Keep one owning job reference per queued drainer. The queue stores this
+// directly, so each worker needs no separately allocated callable.
+struct ParallelWork {
+    virtual void RunUntilDrained() = 0;
+    virtual ~ParallelWork() = default;
+};
+
+template<typename Index, typename F>
+void ParallelFor(ThreadPool& pool, Index count, F&& fn);
+
 // The pool a thread is currently running tasks for (null for external
 // threads), and the current nested task-running depth. Lets ParallelFor
 // recognise pool workers so they can help instead of blocking.
@@ -47,11 +59,21 @@ inline constexpr int kMaxHelpDepth = 8;
 // submitted task has finished. Exceptions thrown inside tasks are captured and
 // re-thrown by TakeError() after the wait.
 class ThreadPool {
+    using Task = std::variant<std::function<void()>, std::shared_ptr<detail::ParallelWork>>;
+
 public:
     explicit ThreadPool(std::size_t thread_count) {
+        if (thread_count == 0) {
+            thread_count = (std::max)(1u, std::thread::hardware_concurrency());
+        }
         workers_.reserve(thread_count);
-        for (std::size_t i = 0; i < thread_count; ++i) {
-            workers_.emplace_back([this] { WorkerLoop(); });
+        try {
+            for (std::size_t i = 0; i < thread_count; ++i) {
+                workers_.emplace_back([this] { WorkerLoop(); });
+            }
+        } catch (...) {
+            Shutdown();
+            throw;
         }
     }
 
@@ -73,12 +95,7 @@ public:
 
     template<typename F>
     void Submit(F&& f) {
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            ++pending_;
-            tasks_.emplace_back(std::forward<F>(f));
-        }
-        cv_.notify_one();
+        Enqueue(std::in_place_index<0>, std::forward<F>(f));
     }
 
     // Blocks until every submitted task has completed. Do not call this from
@@ -92,7 +109,7 @@ public:
     // Pops and executes one queued task. Returns false when the queue is
     // empty. Used by ParallelFor to let a waiting worker keep the pool moving.
     bool TryRunOne() {
-        std::function<void()> task;
+        Task task;
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (tasks_.empty()) {
@@ -114,9 +131,23 @@ public:
     }
 
 private:
-    void RunTask(std::function<void()>& task) {
+    template<typename Index, typename F>
+    friend void detail::ParallelFor(ThreadPool&, Index, F&&);
+
+    template<typename... Args>
+    void Enqueue(Args&&... args) {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            tasks_.emplace_back(std::forward<Args>(args)...);
+            ++pending_;
+        }
+        cv_.notify_one();
+    }
+
+    void RunTask(Task& task) {
         try {
-            task();
+            if (auto* work = std::get_if<1>(&task)) (*work)->RunUntilDrained();
+            else std::get<0>(task)();
         } catch (...) {
             std::lock_guard<std::mutex> lock(mutex_);
             if (!first_error_) {
@@ -135,7 +166,7 @@ private:
     void WorkerLoop() {
         detail::worker_pool = this;
         for (;;) {
-            std::function<void()> task;
+            Task task;
             {
                 std::unique_lock<std::mutex> lock(mutex_);
                 cv_.wait(lock, [this] { return stop_ || !tasks_.empty(); });
@@ -165,7 +196,7 @@ private:
     }
 
     std::vector<std::thread> workers_;
-    std::deque<std::function<void()>> tasks_;
+    std::deque<Task> tasks_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::condition_variable done_cv_;
@@ -180,18 +211,20 @@ namespace detail {
 // The run is complete exactly when every chunk has been executed, no matter
 // which thread executed it. Heap-allocated and shared_ptr-owned so queue tasks
 // that outlive the run stay valid (they find the cursor exhausted and return).
-struct ParallelJob {
+template<typename F>
+struct ParallelJob final : ParallelWork {
     const std::size_t n;
     const std::size_t chunk;
+    const std::size_t chunks;
     std::atomic<std::size_t> next{0};
     std::atomic<std::size_t> remaining;
-    std::function<void(std::size_t, std::size_t)> fn;
+    F fn;
     std::mutex mutex;             // guards error and cv wakeups
     std::condition_variable cv;   // for external (non-worker) waiters
     std::exception_ptr error;
 
-    ParallelJob(std::size_t n_, std::size_t chunk_, std::function<void(std::size_t, std::size_t)> fn_)
-        : n(n_), chunk(chunk_), remaining((n_ + chunk_ - 1) / chunk_), fn(std::move(fn_)) {}
+    ParallelJob(std::size_t n_, std::size_t chunk_, F fn_)
+        : n(n_), chunk(chunk_), chunks(n_ / chunk_ + (n_ % chunk_ != 0)), remaining(chunks), fn(std::move(fn_)) {}
 
     bool Done() const {
         return remaining.load(std::memory_order_acquire) == 0;
@@ -200,11 +233,12 @@ struct ParallelJob {
     // Claims and executes one chunk. Returns false when the cursor is
     // exhausted (the chunk may still be in flight elsewhere).
     bool RunOneChunk() {
-        const std::size_t begin = next.fetch_add(chunk, std::memory_order_relaxed);
-        if (begin >= n) {
+        const auto index = next.fetch_add(1, std::memory_order_relaxed);
+        if (index >= chunks) {
             return false;
         }
-        const std::size_t end = std::min(n, begin + chunk);
+        const std::size_t begin = index * chunk;
+        const std::size_t end = begin + (std::min)(n - begin, chunk);
         std::exception_ptr thrown;
         try {
             fn(begin, end);
@@ -225,7 +259,7 @@ struct ParallelJob {
     }
 
     // Executes chunks until the cursor is exhausted.
-    void RunUntilDrained() {
+    void RunUntilDrained() override {
         while (RunOneChunk()) {
         }
     }
@@ -271,17 +305,19 @@ void ParallelFor(ThreadPool& pool, Index count, F&& fn) {
     }
 
     const std::size_t chunk = std::max<std::size_t>(kMinChunk, n / (workers * 4));
-    auto job = std::make_shared<ParallelJob>(
-        n, chunk,
-        [f = std::forward<F>(fn)](std::size_t b, std::size_t e) {
-            f(static_cast<Index>(b), static_cast<Index>(e));
-        });
+    auto job = std::make_shared<ParallelJob<std::decay_t<F>>>(n, chunk, std::forward<F>(fn));
 
     // Queue one cursor-drainer per worker. They only accelerate the run:
     // completion is tracked per chunk, so tasks that never get picked up (or
     // get picked up after the run already finished) are harmless.
-    for (std::size_t i = 0; i < workers; ++i) {
-        pool.Submit([job] { job->RunUntilDrained(); });
+    std::exception_ptr submit_error;
+    try {
+        // The caller also drains chunks.
+        for (std::size_t i = 1; i < workers; ++i) {
+            pool.Enqueue(std::in_place_index<1>, job);
+        }
+    } catch (...) {
+        submit_error = std::current_exception();
     }
 
     if (pool.IsWorkerThread()) {
@@ -306,6 +342,7 @@ void ParallelFor(ThreadPool& pool, Index count, F&& fn) {
         job->WaitExternal();
     }
 
+    if (submit_error) std::rethrow_exception(submit_error);
     if (std::exception_ptr error = job->TakeError()) {
         std::rethrow_exception(error);
     }
