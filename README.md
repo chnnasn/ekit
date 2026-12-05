@@ -186,6 +186,10 @@ component references and optional pointers.
 
 ## Integration
 
+Header-only component, event and World identifiers can be allocated separately in different
+DLLs or shared objects. Keep registration and operations on a World in the same module,
+and use application-defined IDs for data exchanged across module boundaries.
+
 Header-only, zero runtime dependencies:
 
 - **CMake**

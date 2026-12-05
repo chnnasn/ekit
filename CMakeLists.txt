@@ -1,13 +1,19 @@
 cmake_minimum_required(VERSION 3.14)
 project(ekit VERSION 0.1.0 LANGUAGES CXX)
 
-option(EKIT_BUILD_TESTS "Build the ekit test suite" ON)
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    set(EKIT_STANDALONE ON)
+else()
+    set(EKIT_STANDALONE OFF)
+endif()
+
+option(EKIT_BUILD_TESTS "Build the ekit test suite" ${EKIT_STANDALONE})
 option(EKIT_BUILD_QUERY_BENCHMARK "Build the sparse query coverage benchmark" OFF)
 set(EKIT_TOMCAT_SCENE_WORLD_DIR "" CACHE PATH "Optional directory containing TomCat dev_ekit's SceneWorld.h")
-option(EKIT_BUILD_EXAMPLES "Build the ekit examples" ON)
-option(EKIT_BUILD_BOIDS "Build the boids case study" ON)
-option(EKIT_BUILD_BOIDS_LIVE "Build the boids GLFW live viewer (needs local GLFW)" ON)
-option(EKIT_BUILD_ENTT_COMPARE "Build the ekit vs EnTT comparison benchmark (needs local EnTT)" ON)
+option(EKIT_BUILD_EXAMPLES "Build the ekit examples" ${EKIT_STANDALONE})
+option(EKIT_BUILD_BOIDS "Build the boids case study" ${EKIT_STANDALONE})
+option(EKIT_BUILD_BOIDS_LIVE "Build the boids GLFW live viewer (needs local GLFW)" ${EKIT_STANDALONE})
+option(EKIT_BUILD_ENTT_COMPARE "Build the ekit vs EnTT comparison benchmark (needs local EnTT)" ${EKIT_STANDALONE})
 set(EKIT_GLFW_ROOT "" CACHE PATH "Path to a local GLFW checkout (NOT part of this repo)")
 
 # ---------------------------------------------------------------------------
