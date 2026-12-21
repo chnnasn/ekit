@@ -23,7 +23,9 @@
 
 #include "world.hpp"
 
+#include <array>
 #include <memory>
+#include <optional>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -31,10 +33,38 @@
 namespace ekit {
 
 // ---------------------------------------------------------------------------
-// Dependency declarations
+// Built-in SystemGroup tags
+// ---------------------------------------------------------------------------
+
+// Empty tag types defining coarse execution phases. Register desired order
+// via scheduler.AddGroup<InitializationGroup>().AddGroup<SimulationGroup>()...
+struct DefaultSystemGroup {};
+struct InitializationGroup {};
+struct SimulationGroup {};
+struct LateUpdateGroup {};
+struct PresentationGroup {};
+struct CleanupGroup {};
+
+// ---------------------------------------------------------------------------
+// Dependency, ordering, requirement, and lifecycle declarations
 // ---------------------------------------------------------------------------
 
 namespace detail {
+
+template<typename G>
+const char* GroupNameOf() noexcept {
+    if constexpr (std::is_same_v<G, DefaultSystemGroup>) return "DefaultSystemGroup";
+    else if constexpr (std::is_same_v<G, InitializationGroup>) return "InitializationGroup";
+    else if constexpr (std::is_same_v<G, SimulationGroup>) return "SimulationGroup";
+    else if constexpr (std::is_same_v<G, LateUpdateGroup>) return "LateUpdateGroup";
+    else if constexpr (std::is_same_v<G, PresentationGroup>) return "PresentationGroup";
+    else if constexpr (std::is_same_v<G, CleanupGroup>) return "CleanupGroup";
+    else if constexpr (requires { { G::GetGroupName() } -> std::convertible_to<const char*>; }) {
+        return G::GetGroupName();
+    } else {
+        return typeid(G).name();
+    }
+}
 
 template<typename T, typename = void>
 struct SystemReads { using type = TypeList<>; };
@@ -68,6 +98,42 @@ struct SystemWriteResources<T, std::void_t<typename T::WriteResources>> {
 template<typename T>
 using SystemWriteResources_t = typename SystemWriteResources<T>::type;
 
+template<typename T, typename = void>
+struct SystemGroup { using type = DefaultSystemGroup; };
+template<typename T>
+struct SystemGroup<T, std::void_t<typename T::UpdateInGroup>> {
+    using type = typename T::UpdateInGroup;
+};
+template<typename T>
+using SystemGroup_t = typename SystemGroup<T>::type;
+
+template<typename T, typename = void>
+struct SystemUpdateBefore { using type = TypeList<>; };
+template<typename T>
+struct SystemUpdateBefore<T, std::void_t<typename T::UpdateBefore>> {
+    using type = typename T::UpdateBefore;
+};
+template<typename T>
+using SystemUpdateBefore_t = typename SystemUpdateBefore<T>::type;
+
+template<typename T, typename = void>
+struct SystemUpdateAfter { using type = TypeList<>; };
+template<typename T>
+struct SystemUpdateAfter<T, std::void_t<typename T::UpdateAfter>> {
+    using type = typename T::UpdateAfter;
+};
+template<typename T>
+using SystemUpdateAfter_t = typename SystemUpdateAfter<T>::type;
+
+template<typename T, typename = void>
+struct SystemRequireForUpdate { using type = TypeList<>; };
+template<typename T>
+struct SystemRequireForUpdate<T, std::void_t<typename T::RequireForUpdate>> {
+    using type = typename T::RequireForUpdate;
+};
+template<typename T>
+using SystemRequireForUpdate_t = typename SystemRequireForUpdate<T>::type;
+
 template<typename List>
 struct ValidAccessList : std::false_type {};
 template<typename... Ts>
@@ -83,6 +149,32 @@ template<typename List>
 struct ValidResourceList : std::false_type {};
 template<typename... Ts>
 struct ValidResourceList<TypeList<Ts...>> : AllResources<TypeList<Ts...>> {};
+
+template<typename G>
+constexpr bool ValidGroupType() {
+    using Raw = std::remove_cv_t<G>;
+    return !std::is_reference_v<G> && std::is_class_v<Raw> && !IsTypeList<Raw>::value;
+}
+
+template<typename T>
+constexpr bool ValidSystemGroup() {
+    return ValidGroupType<SystemGroup_t<T>>();
+}
+
+template<typename List>
+struct ValidSystemOrderList : std::false_type {};
+template<typename... Ts>
+struct ValidSystemOrderList<TypeList<Ts...>>
+    : std::bool_constant<((!std::is_reference_v<Ts> &&
+                           std::is_class_v<std::remove_cv_t<Ts>> &&
+                           !IsTypeList<std::remove_cv_t<Ts>>::value) && ...)> {};
+
+template<typename List>
+struct ValidRequireForUpdateList : std::false_type {};
+template<typename... Ts>
+struct ValidRequireForUpdateList<TypeList<Ts...>>
+    : std::bool_constant<((IsComponent<std::remove_const_t<Ts>>::value ||
+                           IsTag<std::remove_const_t<Ts>>::value) && ...)> {};
 
 template<typename T>
 constexpr bool ValidSystemAccess() {
@@ -112,6 +204,213 @@ struct AppendResourceIds<TypeList<Ts...>, WorldT> {
     static void Apply(WorldT& world, std::vector<ResourceTypeId>& out) {
         (out.push_back(world.template GetResourceTypeId<Ts>()), ...);
     }
+};
+
+template<typename List>
+struct AppendSystemTypeIds;
+template<typename... Ts>
+struct AppendSystemTypeIds<TypeList<Ts...>> {
+    static void Apply(std::vector<std::size_t>& out) {
+        (out.push_back(TypeIdOf<std::remove_cvref_t<Ts>>()), ...);
+    }
+};
+
+// Optional system lifecycle hooks (zero cost when absent).
+template<typename T>
+concept HasOnCreate = requires(T& s, World& w) { s.OnCreate(w); };
+template<typename T>
+concept HasOnStart = requires(T& s, World& w) { s.OnStart(w); };
+template<typename T>
+concept HasOnStop = requires(T& s, World& w) { s.OnStop(w); };
+template<typename T>
+concept HasOnDestroy = requires(T& s, World& w) { s.OnDestroy(w); };
+
+// Compile-time partition of RequireForUpdate into non-tag data components and tags.
+template<typename Remaining, typename DataAcc, typename TagAcc>
+struct PartitionRequireList {
+    using Data = DataAcc;
+    using Tags = TagAcc;
+};
+
+template<typename Head, typename... Tail, typename... DataTs, typename... TagTs>
+struct PartitionRequireList<TypeList<Head, Tail...>, TypeList<DataTs...>, TypeList<TagTs...>>
+    : PartitionRequireList<
+          TypeList<Tail...>,
+          std::conditional_t<IsTag<std::remove_const_t<Head>>::value,
+                             TypeList<DataTs...>,
+                             TypeList<DataTs..., std::remove_const_t<Head>>>,
+          std::conditional_t<IsTag<std::remove_const_t<Head>>::value,
+                             TypeList<TagTs..., std::remove_const_t<Head>>,
+                             TypeList<TagTs...>>> {};
+
+template<typename DataList, typename TagList>
+struct RequireForUpdateEval;
+
+// Case 1: Both empty -> always true (zero state).
+template<>
+struct RequireForUpdateEval<TypeList<>, TypeList<>> {
+    void Validate(World&) {}
+    bool Any(World&) { return true; }
+};
+
+// Case 2: Data components only -> cached Query<DataTs...>.Any() keyed by WorldId.
+template<typename... DataTs>
+struct RequireForUpdateEval<TypeList<DataTs...>, TypeList<>> {
+    using CachedQuery = decltype(std::declval<const World&>().template Query<DataTs...>());
+
+    void EnsureQuery(World& world) {
+        const std::uint64_t wid = world.WorldId();
+        if (!cached_query_ || cached_world_id_ != wid) {
+            cached_query_.emplace(std::as_const(world).template Query<DataTs...>());
+            cached_world_id_ = wid;
+        }
+    }
+
+    void Validate(World& world) {
+        ((void)world.template GetComponentTypeId<DataTs>(), ...);
+        EnsureQuery(world);
+        (void)cached_query_->Any();
+    }
+
+    bool Any(World& world) {
+        EnsureQuery(world);
+        return cached_query_->Any();
+    }
+
+private:
+    std::optional<CachedQuery> cached_query_;
+    std::uint64_t cached_world_id_ = 0;
+};
+
+// Case 3: Both data components and tags -> cached Query<DataTs...>().WithTag<TagTs...>().Any().
+template<typename... DataTs, typename... TagTs>
+struct RequireForUpdateEval<TypeList<DataTs...>, TypeList<TagTs...>> {
+    using CachedQuery = decltype(
+        std::declval<const World&>().template Query<DataTs...>().template WithTag<TagTs...>());
+
+    void EnsureQuery(World& world) {
+        const std::uint64_t wid = world.WorldId();
+        if (!cached_query_ || cached_world_id_ != wid) {
+            cached_query_.emplace(
+                std::as_const(world).template Query<DataTs...>().template WithTag<TagTs...>());
+            cached_world_id_ = wid;
+        }
+    }
+
+    void Validate(World& world) {
+        ((void)world.template GetComponentTypeId<DataTs>(), ...);
+        ((void)world.template GetComponentTypeId<TagTs>(), ...);
+        EnsureQuery(world);
+        (void)cached_query_->Any();
+    }
+
+    bool Any(World& world) {
+        EnsureQuery(world);
+        return cached_query_->Any();
+    }
+
+private:
+    std::optional<CachedQuery> cached_query_;
+    std::uint64_t cached_world_id_ = 0;
+};
+
+// Case 4: Tags only -> zero-allocation cached archetype / sparse-tag presence check.
+template<typename... TagTs>
+struct RequireForUpdateEval<TypeList<>, TypeList<TagTs...>> {
+    static constexpr std::size_t kN = sizeof...(TagTs);
+
+    void EnsureResolved(World& world) {
+        const std::uint64_t wid = world.WorldId();
+        const std::uint64_t reg = world.Versions().registration;
+        if (cached_world_id_ == wid && cached_reg_version_ == reg) {
+            return;
+        }
+        std::array<ComponentTypeId, kN> ids{world.template GetComponentTypeId<TagTs>()...};
+        dense_count_ = 0;
+        sparse_count_ = 0;
+        for (ComponentTypeId id : ids) {
+            if (world.IsSparseId(id)) {
+                sparse_ids_[sparse_count_++] = id;
+            } else {
+                dense_ids_[dense_count_++] = id;
+            }
+        }
+        cached_world_id_ = wid;
+        cached_reg_version_ = reg;
+    }
+
+    void Validate(World& world) {
+        EnsureResolved(world);
+    }
+
+    bool Any(World& world) {
+        EnsureResolved(world);
+        if (sparse_count_ == 0) {
+            for (const auto& a : world.Archetypes()) {
+                if (a->RowCount() == 0) continue;
+                bool ok = true;
+                for (std::size_t i = 0; i < dense_count_; ++i) {
+                    if (a->ColumnIndex(dense_ids_[i]) < 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) return true;
+            }
+            return false;
+        }
+        const auto& sparse_storages = world.SparseStorages();
+        const IComponentStorage* driver = sparse_storages[sparse_ids_[0]].get();
+        for (std::size_t i = 1; i < sparse_count_; ++i) {
+            const IComponentStorage* candidate = sparse_storages[sparse_ids_[i]].get();
+            if (candidate->Size() < driver->Size()) {
+                driver = candidate;
+            }
+        }
+        if (driver->Size() == 0) return false;
+        if (sparse_count_ == 1 && dense_count_ == 0) return true;
+        for (EntityId index : driver->Entities()) {
+            bool ok = true;
+            for (std::size_t i = 0; i < sparse_count_; ++i) {
+                if (!sparse_storages[sparse_ids_[i]]->Contains(index)) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (!ok) continue;
+            if (dense_count_ != 0) {
+                const auto& a = *world.Archetypes()[world.EntityArchetype(index)];
+                for (std::size_t i = 0; i < dense_count_; ++i) {
+                    if (a.ColumnIndex(dense_ids_[i]) < 0) {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if (ok) return true;
+        }
+        return false;
+    }
+
+private:
+    std::array<ComponentTypeId, kN> dense_ids_{};
+    std::array<ComponentTypeId, kN> sparse_ids_{};
+    std::size_t dense_count_ = 0;
+    std::size_t sparse_count_ = 0;
+    std::uint64_t cached_world_id_ = 0;
+    std::uint64_t cached_reg_version_ = 0;
+};
+
+template<typename List>
+struct RequireForUpdateChecker {
+    using Parts = PartitionRequireList<List, TypeList<>, TypeList<>>;
+    using Eval = RequireForUpdateEval<typename Parts::Data, typename Parts::Tags>;
+
+    void Validate(World& world) { eval_.Validate(world); }
+    bool Any(World& world) { return eval_.Any(world); }
+
+private:
+    Eval eval_{};
 };
 
 // Reactive system capability detection (C++20 concepts).
@@ -170,10 +469,15 @@ class ReactiveSystemAdapter {
                   "components and at least one of OnAdded / OnChanged / OnRemoved(World&, Entity).");
 
 public:
+    using EkitWrappedSystem = T;
     using Reads = detail::SystemReads_t<T>;
     using Writes = detail::SystemWrites_t<T>;
     using ReadResources = detail::SystemReadResources_t<T>;
     using WriteResources = detail::SystemWriteResources_t<T>;
+    using UpdateInGroup = detail::SystemGroup_t<T>;
+    using UpdateBefore = detail::SystemUpdateBefore_t<T>;
+    using UpdateAfter = detail::SystemUpdateAfter_t<T>;
+    using RequireForUpdate = detail::SystemRequireForUpdate_t<T>;
 
     ReactiveSystemAdapter(World& world, T system)
         : system_(std::move(system)),
@@ -219,6 +523,19 @@ public:
         }
     }
 
+    void OnCreate(World& world) requires detail::HasOnCreate<T> {
+        system_.OnCreate(world);
+    }
+    void OnStart(World& world) requires detail::HasOnStart<T> {
+        system_.OnStart(world);
+    }
+    void OnStop(World& world) requires detail::HasOnStop<T> {
+        system_.OnStop(world);
+    }
+    void OnDestroy(World& world) requires detail::HasOnDestroy<T> {
+        system_.OnDestroy(world);
+    }
+
     T& System() noexcept { return system_; }
     const T& System() const noexcept { return system_; }
 
@@ -259,10 +576,44 @@ public:
         (void)write_resources;
     }
 
+    virtual void OnCreate(World& world) { (void)world; }
+    virtual void OnStart(World& world) { (void)world; }
+    virtual void OnStop(World& world) { (void)world; }
+    virtual void OnDestroy(World& world) { (void)world; }
+
+    virtual bool HasRequireForUpdate() const { return false; }
+    virtual void GetRequirementIds(World& world, std::vector<ComponentTypeId>& reqs) {
+        (void)world;
+        (void)reqs;
+    }
+    virtual void ValidateRequirements(World& world) { (void)world; }
+    virtual bool ShouldUpdate(World& world) { (void)world; return true; }
+
+    virtual std::size_t GetGroupTypeId() const {
+        return detail::TypeIdOf<DefaultSystemGroup>();
+    }
+    virtual const char* GetGroupName() const {
+        return "DefaultSystemGroup";
+    }
+    virtual void GetSystemTypeIds(std::vector<std::size_t>& out) const { (void)out; }
+    virtual void GetUpdateBefore(std::vector<std::size_t>& out) const { (void)out; }
+    virtual void GetUpdateAfter(std::vector<std::size_t>& out) const { (void)out; }
+
     virtual const char* GetName() const = 0;
 };
 
 namespace detail {
+
+template<typename T>
+const char* SystemNameOf() noexcept {
+    if constexpr (requires { { T::GetSystemName() } -> std::convertible_to<const char*>; }) {
+        return T::GetSystemName();
+    } else if constexpr (requires { typename T::EkitWrappedSystem; }) {
+        return SystemNameOf<typename T::EkitWrappedSystem>();
+    } else {
+        return typeid(T).name();
+    }
+}
 
 template<typename T>
 class SystemWrapper final : public ISystem {
@@ -286,12 +637,84 @@ public:
         AppendResourceIds<SystemWriteResources_t<T>, World>::Apply(world, write_resources);
     }
 
+    void OnCreate(World& world) override {
+        if constexpr (HasOnCreate<T>) {
+            system_.OnCreate(world);
+        } else {
+            (void)world;
+        }
+    }
+
+    void OnStart(World& world) override {
+        if constexpr (HasOnStart<T>) {
+            system_.OnStart(world);
+        } else {
+            (void)world;
+        }
+    }
+
+    void OnStop(World& world) override {
+        if constexpr (HasOnStop<T>) {
+            system_.OnStop(world);
+        } else {
+            (void)world;
+        }
+    }
+
+    void OnDestroy(World& world) override {
+        if constexpr (HasOnDestroy<T>) {
+            system_.OnDestroy(world);
+        } else {
+            (void)world;
+        }
+    }
+
+    bool HasRequireForUpdate() const override {
+        return !IsEmptyList<SystemRequireForUpdate_t<T>>::value;
+    }
+
+    void GetRequirementIds(World& world, std::vector<ComponentTypeId>& reqs) override {
+        AppendTypeIds<SystemRequireForUpdate_t<T>, World>::Apply(world, reqs);
+    }
+
+    void ValidateRequirements(World& world) override {
+        require_checker_.Validate(world);
+    }
+
+    bool ShouldUpdate(World& world) override {
+        return require_checker_.Any(world);
+    }
+
+    std::size_t GetGroupTypeId() const override {
+        return TypeIdOf<std::remove_cv_t<SystemGroup_t<T>>>();
+    }
+
+    const char* GetGroupName() const override {
+        return GroupNameOf<std::remove_cv_t<SystemGroup_t<T>>>();
+    }
+
+    void GetSystemTypeIds(std::vector<std::size_t>& out) const override {
+        out.push_back(TypeIdOf<std::remove_cvref_t<T>>());
+        if constexpr (requires { typename T::EkitWrappedSystem; }) {
+            out.push_back(TypeIdOf<std::remove_cvref_t<typename T::EkitWrappedSystem>>());
+        }
+    }
+
+    void GetUpdateBefore(std::vector<std::size_t>& out) const override {
+        AppendSystemTypeIds<SystemUpdateBefore_t<T>>::Apply(out);
+    }
+
+    void GetUpdateAfter(std::vector<std::size_t>& out) const override {
+        AppendSystemTypeIds<SystemUpdateAfter_t<T>>::Apply(out);
+    }
+
     const char* GetName() const override {
-        return typeid(T).name();
+        return SystemNameOf<T>();
     }
 
 private:
     T system_;
+    RequireForUpdateChecker<SystemRequireForUpdate_t<T>> require_checker_{};
 };
 
 } // namespace detail

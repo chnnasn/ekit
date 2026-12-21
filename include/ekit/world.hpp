@@ -24,7 +24,10 @@
 
 #include "core.hpp"
 #include "entity.hpp"
+#include "memory.hpp"
 #include "component.hpp"
+#include "diagnostics.hpp"
+#include "dynamic_buffer.hpp"
 #include "query.hpp"
 
 #include <algorithm>
@@ -77,6 +80,8 @@ public:
     virtual void Flush(class EventBus& bus) = 0;
     virtual std::size_t Size() const = 0;
     virtual void Clear() = 0;
+    virtual std::size_t MemoryBytes() const = 0;
+    virtual std::size_t UsedMemoryBytes() const = 0;
 };
 
 } // namespace detail
@@ -223,6 +228,22 @@ public:
                 slots[i].fn(data);
             }
         }
+    }
+
+    std::size_t MemoryBytes() const noexcept {
+        std::size_t bytes = sizeof(*this) + sinks_.bucket_count() * sizeof(void*);
+        for (const auto& [_, sink] : sinks_) {
+            bytes += sizeof(Sink) + sink.slots.size() * sizeof(HandlerSlot);
+        }
+        return bytes;
+    }
+
+    std::size_t UsedMemoryBytes() const noexcept {
+        std::size_t bytes = sizeof(*this);
+        for (const auto& [_, sink] : sinks_) {
+            bytes += sizeof(Sink) + sink.active * sizeof(HandlerSlot);
+        }
+        return bytes;
     }
 
 private:
@@ -545,10 +566,17 @@ class World {
 
 public:
     World() = default;
+    explicit World(const WorldConfig& config)
+        : config_(config.Normalized()),
+          column_memory_resource_(config.memory_resource) {}
     World(const World&) = delete;
     World& operator=(const World&) = delete;
     World(World&&) = delete;
     World& operator=(World&&) = delete;
+
+    const WorldConfig& Config() const noexcept {
+        return config_;
+    }
 
     // =====================================================================
     // Component registration (explicit, mandatory)
@@ -612,6 +640,55 @@ public:
     template<typename... Ts>
     void RegisterSparseTags() {
         (RegisterSparseTag<Ts>(), ...);
+    }
+
+    // =====================================================================
+    // DynamicBuffer convenience methods (Sparse SBO per-entity buffers)
+    // =====================================================================
+
+    template<typename T, std::size_t InlineCap = 8>
+    ComponentTypeId RegisterBuffer() {
+        return RegisterSparseComponent<DynamicBuffer<T, InlineCap>>();
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    bool IsBufferRegistered() const {
+        return IsComponentRegistered<DynamicBuffer<T, InlineCap>>();
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    DynamicBuffer<T, InlineCap>& AddBuffer(Entity e) {
+        return Add<DynamicBuffer<T, InlineCap>>(e);
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    DynamicBuffer<T, InlineCap>& GetBuffer(Entity e) {
+        return Get<DynamicBuffer<T, InlineCap>>(e);
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    const DynamicBuffer<T, InlineCap>& GetBuffer(Entity e) const {
+        return Get<DynamicBuffer<T, InlineCap>>(e);
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    DynamicBuffer<T, InlineCap>* TryGetBuffer(Entity e) {
+        return TryGet<DynamicBuffer<T, InlineCap>>(e);
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    const DynamicBuffer<T, InlineCap>* TryGetBuffer(Entity e) const {
+        return TryGet<DynamicBuffer<T, InlineCap>>(e);
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    bool HasBuffer(Entity e) const {
+        return Has<DynamicBuffer<T, InlineCap>>(e);
+    }
+
+    template<typename T, std::size_t InlineCap = 8>
+    bool RemoveBuffer(Entity e) {
+        return Remove<DynamicBuffer<T, InlineCap>>(e);
     }
 
     // =====================================================================
@@ -951,6 +1028,13 @@ public:
         return true;
     }
 
+    const char* GetResourceName(ResourceTypeId id) const {
+        if (id < resource_storages_.size() && resource_storages_[id]) {
+            return resource_storages_[id]->GetTypeName();
+        }
+        return "<unknown resource>";
+    }
+
     // =====================================================================
     // World Statistics
     // =====================================================================
@@ -973,6 +1057,199 @@ public:
         stats.change_version = versions_.change;
         return stats;
     }
+
+    MemoryStatistics GetMemoryStatistics() const {
+        MemoryStatistics stats;
+        std::size_t used = 0;
+
+        // 1. Entity tables & name maps
+        const std::size_t entity_reserved =
+            entities_.capacity() * sizeof(Entity) +
+            alive_.capacity() * sizeof(std::uint8_t) +
+            free_list_.capacity() * sizeof(EntityId) +
+            entity_archetype_.capacity() * sizeof(std::size_t) +
+            entity_row_.capacity() * sizeof(std::size_t) +
+            entity_sparse_mask_.capacity() * sizeof(std::uint64_t);
+        const std::size_t entity_used =
+            entities_.size() * sizeof(Entity) +
+            alive_.size() * sizeof(std::uint8_t) +
+            free_list_.size() * sizeof(EntityId) +
+            entity_archetype_.size() * sizeof(std::size_t) +
+            entity_row_.size() * sizeof(std::size_t) +
+            entity_sparse_mask_.size() * sizeof(std::uint64_t);
+        std::size_t name_reserved =
+            name_to_entity_.bucket_count() * sizeof(void*) +
+            entity_to_name_.bucket_count() * sizeof(void*);
+        std::size_t name_used = 0;
+        for (const auto& [nm, _] : name_to_entity_) {
+            const std::size_t heap_cap = nm.capacity() > sizeof(std::string) ? nm.capacity() : 0;
+            const std::size_t heap_used = nm.capacity() > sizeof(std::string) ? nm.size() : 0;
+            name_reserved += sizeof(std::string) + heap_cap + sizeof(Entity);
+            name_used += sizeof(std::string) + heap_used + sizeof(Entity);
+        }
+        for (const auto& [_, nm] : entity_to_name_) {
+            const std::size_t heap_cap = nm.capacity() > sizeof(std::string) ? nm.capacity() : 0;
+            const std::size_t heap_used = nm.capacity() > sizeof(std::string) ? nm.size() : 0;
+            name_reserved += sizeof(EntityId) + sizeof(std::string) + heap_cap;
+            name_used += sizeof(EntityId) + sizeof(std::string) + heap_used;
+        }
+        stats.entity_memory = entity_reserved + name_reserved;
+        used += entity_used + (std::min)(name_used, name_reserved);
+
+        // 2. Dense component columns & archetype metadata
+        std::size_t dense_used = 0;
+        std::size_t meta_reserved =
+            archetypes_.capacity() * sizeof(std::unique_ptr<Archetype>) +
+            component_infos_.capacity() * sizeof(ComponentInfo) +
+            component_kinds_.capacity() * sizeof(StorageKind) +
+            transition_scratch_.capacity() * sizeof(ComponentTypeId) +
+            sparse_storages_.capacity() * sizeof(std::unique_ptr<IComponentStorage>) +
+            enable_bitsets_.capacity() * sizeof(std::unique_ptr<EnableBitSet>) +
+            change_trackers_.capacity() * sizeof(std::unique_ptr<ComponentChangeTracker>) +
+            resource_storages_.capacity() * sizeof(std::unique_ptr<IResourceStorage>);
+        std::size_t meta_used =
+            archetypes_.size() * sizeof(std::unique_ptr<Archetype>) +
+            component_infos_.size() * sizeof(ComponentInfo) +
+            component_kinds_.size() * sizeof(StorageKind) +
+            transition_scratch_.size() * sizeof(ComponentTypeId) +
+            sparse_storages_.size() * sizeof(std::unique_ptr<IComponentStorage>) +
+            enable_bitsets_.size() * sizeof(std::unique_ptr<EnableBitSet>) +
+            change_trackers_.size() * sizeof(std::unique_ptr<ComponentChangeTracker>) +
+            resource_storages_.size() * sizeof(std::unique_ptr<IResourceStorage>);
+
+        for (const auto& a : archetypes_) {
+            if (!a) continue;
+            meta_reserved += sizeof(Archetype) +
+                             a->types.capacity() * sizeof(ComponentTypeId) +
+                             a->col_of_type.capacity() * sizeof(std::int16_t) +
+                             a->sizes.capacity() * sizeof(std::size_t) +
+                             a->aligns.capacity() * sizeof(std::size_t) +
+                             a->entities.capacity() * sizeof(EntityId) +
+                             a->columns.capacity() * sizeof(AlignedBytes) +
+                             a->add_plans.capacity() * sizeof(std::unique_ptr<Archetype::TransitionPlan>) +
+                             a->remove_plans.capacity() * sizeof(std::unique_ptr<Archetype::TransitionPlan>);
+            meta_used += sizeof(Archetype) +
+                         a->types.size() * sizeof(ComponentTypeId) +
+                         a->col_of_type.size() * sizeof(std::int16_t) +
+                         a->sizes.size() * sizeof(std::size_t) +
+                         a->aligns.size() * sizeof(std::size_t) +
+                         a->entities.size() * sizeof(EntityId) +
+                         a->columns.size() * sizeof(AlignedBytes) +
+                         a->add_plans.size() * sizeof(std::unique_ptr<Archetype::TransitionPlan>) +
+                         a->remove_plans.size() * sizeof(std::unique_ptr<Archetype::TransitionPlan>);
+            for (const auto& p : a->add_plans) {
+                if (!p) continue;
+                meta_reserved += sizeof(Archetype::TransitionPlan) +
+                                 p->copies.capacity() * sizeof(Archetype::ColumnCopy);
+                meta_used += sizeof(Archetype::TransitionPlan) +
+                             p->copies.size() * sizeof(Archetype::ColumnCopy);
+            }
+            for (const auto& p : a->remove_plans) {
+                if (!p) continue;
+                meta_reserved += sizeof(Archetype::TransitionPlan) +
+                                 p->copies.capacity() * sizeof(Archetype::ColumnCopy);
+                meta_used += sizeof(Archetype::TransitionPlan) +
+                             p->copies.size() * sizeof(Archetype::ColumnCopy);
+            }
+            for (const auto& col : a->columns) {
+                stats.dense_component_memory += col.Capacity();
+                dense_used += col.Size();
+            }
+        }
+        for (const auto& bs : enable_bitsets_) {
+            if (!bs) continue;
+            meta_reserved += bs->MemoryBytes();
+            meta_used += bs->UsedMemoryBytes();
+        }
+        for (const auto& tr : change_trackers_) {
+            if (!tr) continue;
+            meta_reserved += tr->MemoryBytes();
+            meta_used += tr->UsedMemoryBytes();
+        }
+        stats.archetype_metadata_memory = meta_reserved;
+        used += dense_used + (std::min)(meta_used, meta_reserved);
+
+        // 3. Sparse component storages
+        std::size_t sparse_used = 0;
+        for (std::size_t cid = 0; cid < sparse_storages_.size(); ++cid) {
+            const auto& s = sparse_storages_[cid];
+            if (!s) continue;
+            const std::size_t mem = s->MemoryBytes();
+            stats.sparse_component_memory += mem;
+            const std::size_t elem_size =
+                cid < component_infos_.size() ? component_infos_[cid].size : 0;
+            const std::size_t live =
+                s->Size() * (elem_size + sizeof(EntityId) + sizeof(std::uint32_t));
+            sparse_used += (std::min)(live, mem);
+        }
+        used += sparse_used;
+
+        // 4. Query cache
+        std::size_t qcache_reserved = 0;
+        std::size_t qcache_used = 0;
+        if (query_cache_ready_.load(std::memory_order_acquire) && query_cache_) {
+            std::shared_lock<std::shared_mutex> lock(query_cache_->mutex);
+            qcache_reserved += sizeof(QueryCache) +
+                               query_cache_->columns.capacity() * sizeof(std::vector<std::int16_t>);
+            qcache_used += sizeof(QueryCache) +
+                           query_cache_->columns.size() * sizeof(std::vector<std::int16_t>);
+            for (const auto& row : query_cache_->columns) {
+                qcache_reserved += row.capacity() * sizeof(std::int16_t);
+                qcache_used += row.size() * sizeof(std::int16_t);
+            }
+            for (const auto& plan : query_cache_->plans) {
+                qcache_reserved += sizeof(QueryCache::Plan) +
+                                   plan.dense_required.capacity() * sizeof(ComponentTypeId) +
+                                   plan.dense_excluded.capacity() * sizeof(ComponentTypeId) +
+                                   plan.dense_any_groups.capacity() * sizeof(std::vector<ComponentTypeId>) +
+                                   plan.matches.capacity() * sizeof(std::uint8_t) +
+                                   plan.matched_aids.capacity() * sizeof(std::size_t);
+                qcache_used += sizeof(QueryCache::Plan) +
+                               plan.dense_required.size() * sizeof(ComponentTypeId) +
+                               plan.dense_excluded.size() * sizeof(ComponentTypeId) +
+                               plan.dense_any_groups.size() * sizeof(std::vector<ComponentTypeId>) +
+                               plan.matches.size() * sizeof(std::uint8_t) +
+                               plan.matched_aids.size() * sizeof(std::size_t);
+                for (const auto& grp : plan.dense_any_groups) {
+                    qcache_reserved += grp.capacity() * sizeof(ComponentTypeId);
+                    qcache_used += grp.size() * sizeof(ComponentTypeId);
+                }
+            }
+        }
+        stats.query_cache_memory = qcache_reserved;
+        used += (std::min)(qcache_used, qcache_reserved);
+
+        // 5. Event bus & deferred event queues
+        std::size_t event_reserved = bus_ ? bus_->MemoryBytes() : 0;
+        std::size_t event_used = bus_ ? bus_->UsedMemoryBytes() : 0;
+        {
+            std::lock_guard<std::mutex> lock(deferred_events_mutex_);
+            event_reserved += deferred_events_.bucket_count() * sizeof(void*);
+            for (const auto& [_, q] : deferred_events_) {
+                if (!q) continue;
+                event_reserved += q->MemoryBytes();
+                event_used += q->UsedMemoryBytes();
+            }
+        }
+        stats.event_memory = event_reserved;
+        used += (std::min)(event_used, event_reserved);
+
+        stats.reserved_memory = stats.TotalCategoryBytes();
+        stats.used_memory = (std::min)(used, stats.reserved_memory);
+        stats.unused_capacity = stats.reserved_memory - stats.used_memory;
+
+        if (const auto* tracker =
+                dynamic_cast<const TrackingMemoryResource*>(config_.memory_resource)) {
+            stats.active_allocations = tracker->ActiveAllocations();
+            stats.total_allocations = tracker->TotalAllocations();
+        }
+        return stats;
+    }
+
+    ValidationReport Validate() const;
+    ValidationReport ValidateEntity(Entity e) const;
+    template<typename T>
+    ValidationReport ValidateStorage() const;
 
     template<typename T>
     ComponentTypeId GetComponentTypeId() const {
@@ -1415,6 +1692,19 @@ public:
             return it->second;
         }
         return Entity::Null;
+    }
+
+    // Clears the entity's name from both name lookup maps. Safe no-op if dead or unnamed.
+    bool ClearName(Entity e) {
+        if (!IsAlive(e)) {
+            return false;
+        }
+        if (auto it = entity_to_name_.find(e.GetIndex()); it != entity_to_name_.end()) {
+            name_to_entity_.erase(it->second);
+            entity_to_name_.erase(it);
+            return true;
+        }
+        return false;
     }
 
     // =====================================================================
@@ -2001,7 +2291,7 @@ public:
             return stats;
         }
         stats.kind = component_kinds_[id];
-        if (stats.kind == StorageKind::Sparse) {
+        if (IsSparseId(id)) {
             const auto& s = *sparse_storages_[id];
             stats.count = s.Size();
             stats.capacity = s.Capacity();
@@ -2065,6 +2355,21 @@ public:
     template<typename... Ts, typename F>
     void ForEachParallel(ThreadPool& pool, F&& func) {
         Query<Ts...>().ForEachParallel(pool, std::forward<F>(func));
+    }
+
+    template<typename... Ts, typename F>
+    void ForEachParallel(ThreadPool& pool, F&& func) const {
+        Query<Ts...>().ForEachParallel(pool, std::forward<F>(func));
+    }
+
+    template<typename... Ts, typename F>
+    void ForEachParallel(ThreadPool& pool, F&& func, ParallelOptions options) {
+        Query<Ts...>().ForEachParallel(pool, std::forward<F>(func), options);
+    }
+
+    template<typename... Ts, typename F>
+    void ForEachParallel(ThreadPool& pool, F&& func, ParallelOptions options) const {
+        Query<Ts...>().ForEachParallel(pool, std::forward<F>(func), options);
     }
 
     // Dense-only SoA batch iteration. Ts... must all be dense components.
@@ -2205,6 +2510,8 @@ public:
     std::size_t EntityArchetype(EntityId index) const { return entity_archetype_[index]; }
     std::size_t EntityRow(EntityId index) const { return entity_row_[index]; }
     Entity EntityAtUnchecked(EntityId index) const noexcept { return entities_[index]; }
+    const std::vector<EntityId>& FreeList() const noexcept { return free_list_; }
+    std::size_t EntitySlotCount() const noexcept { return entities_.size(); }
 
     void ReserveEntities(std::size_t capacity) {
         RequireStructuralAccess();
@@ -2636,6 +2943,16 @@ private:
             pending_.clear();
         }
 
+        std::size_t MemoryBytes() const override {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return sizeof(*this) + pending_.capacity() * sizeof(T);
+        }
+
+        std::size_t UsedMemoryBytes() const override {
+            std::lock_guard<std::mutex> lock(mutex_);
+            return sizeof(*this) + pending_.size() * sizeof(T);
+        }
+
     private:
         mutable std::mutex mutex_;
         std::vector<T> pending_;
@@ -2941,7 +3258,7 @@ private:
         for (ComponentTypeId id : types) {
             a->sizes.push_back(component_infos_[id].size);
             a->aligns.push_back(component_infos_[id].align);
-            a->columns.emplace_back(component_infos_[id].align);
+            a->columns.emplace_back(component_infos_[id].align, column_memory_resource_);
         }
         const std::size_t id = archetypes_.size();
         archetypes_.push_back(std::move(a));
@@ -3027,6 +3344,8 @@ private:
     }
 
     std::uint64_t world_id_ = detail::NextWorldId().fetch_add(1, std::memory_order_relaxed);
+    WorldConfig config_ = WorldConfig{}.Normalized();
+    std::pmr::memory_resource* column_memory_resource_ = nullptr;
     mutable std::atomic<std::size_t> active_visits_{0};
     Signals construct_signals_, update_signals_, destroy_signals_;
     std::vector<ComponentInfo> component_infos_{ComponentInfo{}};
@@ -3070,6 +3389,19 @@ private:
     mutable std::atomic<bool> query_cache_ready_{false};
     mutable std::mutex query_cache_mutex_;
 };
+
+inline ValidationReport World::Validate() const {
+    return WorldValidator::Validate(*this);
+}
+
+inline ValidationReport World::ValidateEntity(Entity e) const {
+    return WorldValidator::ValidateEntity(*this, e);
+}
+
+template<typename T>
+inline ValidationReport World::ValidateStorage() const {
+    return WorldValidator::ValidateStorage<T>(*this);
+}
 
 inline void EventSubscription::Unsubscribe() noexcept {
     if (auto bus = bus_.lock()) {

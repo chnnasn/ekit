@@ -1,36 +1,50 @@
 #pragma once
 // ekit - scheduler.hpp
 //
-// Scheduler runs systems in dependency order. Systems declare Reads/Writes;
-// the scheduler builds a DAG (a writer is ordered before every reader/writer
-// of the same component; two readers of the same component run in parallel)
-// and executes independent systems concurrently on a small thread pool.
+// Scheduler runs systems in dependency order. Systems declare Reads/Writes
+// (and optional ReadResources/WriteResources, UpdateInGroup, UpdateBefore,
+// UpdateAfter, RequireForUpdate, and OnCreate/OnStart/OnStop/OnDestroy hooks).
+//
+// Ordering priority in BuildGraph:
+//   1. SystemGroup boundaries (earlier groups complete before later groups begin)
+//   2. Explicit UpdateBefore / UpdateAfter edges
+//   3. Dataflow edges (Reads/Writes/ReadResources/WriteResources)
+//   4. Registration order for same-level ties
 //
 //   ekit::Scheduler scheduler(4); // 4 worker threads (0 == hardware concurrency)
-//   scheduler.AddSystem(MoveSystem{})
+//   scheduler.AddGroup<ekit::InitializationGroup>()
+//            .AddGroup<ekit::SimulationGroup>()
+//            .AddSystem(MoveSystem{})
 //            .AddSystem(RenderSystem{});
 //   scheduler.Run(world);
 //
 // The dependency graph and serial execution order are resolved once per
-// system-set (AddSystem / Clear invalidate them), not on every Run.
+// system-set (AddGroup / AddSystem / Clear invalidate them), not on every Run.
 // Graph construction uses component inverted indices and dynamic topological
 // ordering (Pearce-Kelly) so writer-writer tie-breaking runs in near-linear
-// time. Parallel execution uses topological task-flow without level barriers.
+// time. Parallel execution uses topological task-flow without level barriers on
+// ThreadPool (owned or shared) or wave-level Dispatch on custom ITaskExecutor.
 
+#include "config.hpp"
+#include "diagnostics.hpp"
 #include "world.hpp"
 #include "system.hpp"
 #include "parallel.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -40,28 +54,82 @@ enum class ScheduleOrder { Dependency, Registration };
 
 class Scheduler {
 public:
+    using DispatchFn = std::function<void(std::size_t, const std::function<void(std::size_t)>&)>;
+
     // thread_count == 0 uses std::thread::hardware_concurrency().
     explicit Scheduler(std::size_t thread_count = 0, ScheduleOrder order = ScheduleOrder::Dependency)
         : thread_count_(thread_count == 0 ? std::max<std::size_t>(1, std::thread::hardware_concurrency())
-                                          : thread_count), order_(order) {}
+                                          : thread_count),
+          order_(order) {}
+
+    // Non-owning constructor sharing an external ThreadPool.
+    explicit Scheduler(ThreadPool& external_pool, ScheduleOrder order = ScheduleOrder::Dependency)
+        : external_pool_(&external_pool),
+          thread_count_(external_pool.ThreadCount()),
+          order_(order) {}
+
+    // Non-owning constructor delegating parallel waves to an external ITaskExecutor.
+    explicit Scheduler(ITaskExecutor& external_executor, ScheduleOrder order = ScheduleOrder::Dependency)
+        : external_executor_(&external_executor),
+          thread_count_(external_executor.WorkerCount()),
+          order_(order) {}
 
     Scheduler(const Scheduler&) = delete;
     Scheduler& operator=(const Scheduler&) = delete;
 
+    // Declares explicit SystemGroup execution order. Idempotent if GroupType
+    // was already added.
+    template<typename GroupType>
+    Scheduler& AddGroup() {
+        static_assert(detail::ValidGroupType<GroupType>(),
+                      "ekit: AddGroup<GroupType>() requires a group tag struct/class type.");
+        using Raw = std::remove_cv_t<GroupType>;
+        const std::size_t gid = detail::TypeIdOf<Raw>();
+        for (const auto& g : explicit_groups_) {
+            if (g.id == gid) {
+                return *this;
+            }
+        }
+        explicit_groups_.push_back(GroupDescriptor{gid, detail::GroupNameOf<Raw>()});
+        graph_dirty_ = true;
+        return *this;
+    }
+
     // Registers a system (a class with Execute(World&) and explicit
-    // Reads/Writes declarations). Copies the system into the scheduler.
+    // Reads/Writes declarations). Moves/copies the system into the scheduler.
     template<typename T>
     Scheduler& AddSystem(T&& system) {
         using System = std::decay_t<T>;
-        constexpr bool valid = detail::IsSystemLike<System>::value &&
-                               detail::ValidSystemAccess<System>();
-        if constexpr (valid) {
-            systems_.push_back(std::make_unique<detail::SystemWrapper<System>>(std::forward<T>(system)));
+        constexpr bool valid_access = detail::IsSystemLike<System>::value &&
+                                      detail::ValidSystemAccess<System>();
+        constexpr bool valid_group = detail::ValidSystemGroup<System>();
+        constexpr bool valid_before =
+            detail::ValidSystemOrderList<detail::SystemUpdateBefore_t<System>>::value;
+        constexpr bool valid_after =
+            detail::ValidSystemOrderList<detail::SystemUpdateAfter_t<System>>::value;
+        constexpr bool valid_require =
+            detail::ValidRequireForUpdateList<detail::SystemRequireForUpdate_t<System>>::value;
+
+        static_assert(valid_access,
+                      "ekit: AddSystem requires Execute(World&) and Reads/Writes (or "
+                      "ReadResources/WriteResources) TypeLists. "
+                      "Use TypeList<> for an independent system; check spelling.");
+        static_assert(valid_group,
+                      "ekit: UpdateInGroup must be a group tag struct/class type (not a TypeList or primitive).");
+        static_assert(valid_before,
+                      "ekit: UpdateBefore must be ekit::TypeList<SystemA, ...> of system types.");
+        static_assert(valid_after,
+                      "ekit: UpdateAfter must be ekit::TypeList<SystemA, ...> of system types.");
+        static_assert(valid_require,
+                      "ekit: RequireForUpdate must be ekit::TypeList<...> where every type satisfies "
+                      "ekit::IsComponent or ekit::IsTag.");
+
+        if constexpr (valid_access && valid_group && valid_before && valid_after && valid_require) {
+            auto wrapper = std::make_unique<detail::SystemWrapper<System>>(std::forward<T>(system));
+            const bool has_req = wrapper->HasRequireForUpdate();
+            entries_.push_back(SystemEntry{std::move(wrapper), false, false, has_req});
             graph_dirty_ = true;
-        } else {
-            static_assert(valid, "ekit: AddSystem requires Execute(World&) and Reads/Writes (or "
-                                 "ReadResources/WriteResources) TypeLists. "
-                                 "Use TypeList<> for an independent system; check spelling.");
+            all_started_ = false;
         }
         return *this;
     }
@@ -73,47 +141,263 @@ public:
         return AddSystem(MakeReactiveSystem(world, std::forward<T>(system)));
     }
 
+    // Switches back to an internal owned ThreadPool with `count` workers.
     Scheduler& SetThreadCount(std::size_t count) {
         thread_count_ = count == 0 ? std::max<std::size_t>(1, std::thread::hardware_concurrency())
                                    : count;
+        external_pool_ = nullptr;
+        external_executor_ = nullptr;
+        executor_fn_ = nullptr;
+        custom_worker_count_ = 0;
         // Rebuild the pool lazily on the next parallel Run; an existing pool
         // cannot change its worker count in place.
         pool_.reset();
         return *this;
     }
 
+    // Switches to a non-owning shared ThreadPool.
+    Scheduler& SetExecutor(ThreadPool& external_pool) {
+        pool_.reset();
+        external_pool_ = &external_pool;
+        external_executor_ = nullptr;
+        executor_fn_ = nullptr;
+        custom_worker_count_ = 0;
+        thread_count_ = external_pool.ThreadCount();
+        return *this;
+    }
+
+    // Switches to a non-owning external ITaskExecutor.
+    Scheduler& SetExecutor(ITaskExecutor& external_executor) {
+        pool_.reset();
+        external_pool_ = nullptr;
+        external_executor_ = &external_executor;
+        executor_fn_ = nullptr;
+        custom_worker_count_ = 0;
+        thread_count_ = external_executor.WorkerCount();
+        return *this;
+    }
+
+    // Switches to a custom callback dispatcher: dispatch_fn(count, task_fn)
+    // must invoke task_fn(0..count-1) and wait until all complete.
+    Scheduler& SetExecutor(DispatchFn dispatch_fn, std::size_t workers) {
+        if (!dispatch_fn) {
+            throw EkitException("ekit: SetExecutor requires a non-empty dispatch callable.");
+        }
+        pool_.reset();
+        external_pool_ = nullptr;
+        external_executor_ = nullptr;
+        executor_fn_ = std::move(dispatch_fn);
+        custom_worker_count_ = workers == 0 ? 1 : workers;
+        thread_count_ = custom_worker_count_;
+        return *this;
+    }
+
     std::size_t GetThreadCount() const {
+        if (external_pool_) return external_pool_->ThreadCount();
+        if (external_executor_) return external_executor_->WorkerCount();
+        if (executor_fn_) return custom_worker_count_;
         return thread_count_;
     }
 
     std::size_t GetSystemCount() const {
-        return systems_.size();
+        return entries_.size();
     }
 
     void Clear() {
-        systems_.clear();
+        entries_.clear();
+        init_order_.clear();
+        explicit_groups_.clear();
+        graph_.reset();
         cached_world_id_ = 0;
         graph_dirty_ = true;
+        all_started_ = false;
+        profile_slots_.clear();
+        total_frame_ms_ = 0.0;
+        profiled_frames_ = 0;
     }
 
-    // Builds the dependency graph and executes all systems. Independent
-    // systems run in parallel on the internal thread pool.
+    // Opt-in per-system & frame profiling (zero overhead when disabled).
+    // Safe to toggle during Run(); changes take effect on the next Run().
+    void EnableProfiling(bool enable) noexcept {
+        profiling_enabled_.store(enable, std::memory_order_release);
+    }
+
+    bool IsProfilingEnabled() const noexcept {
+        return profiling_enabled_.load(std::memory_order_acquire);
+    }
+
+    void ResetProfile() {
+        if (in_run_.load(std::memory_order_acquire)) {
+            throw EkitException(
+                "ekit: Scheduler::ResetProfile() cannot be called while Scheduler::Run() is active.");
+        }
+        total_frame_ms_ = 0.0;
+        profiled_frames_ = 0;
+        for (auto& slot : profile_slots_) {
+            slot.last_ms = 0.0;
+            slot.total_ms = 0.0;
+            slot.max_ms = 0.0;
+            slot.run_count = 0;
+            slot.skip_count = 0;
+        }
+    }
+
+    SchedulerProfile GetProfile() const {
+        if (in_run_.load(std::memory_order_acquire)) {
+            throw EkitException(
+                "ekit: Scheduler::GetProfile() cannot be called while Scheduler::Run() is active.");
+        }
+        SchedulerProfile out;
+        out.total_frame_ms = total_frame_ms_;
+        out.frames = profiled_frames_;
+        out.systems.reserve(entries_.size());
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            SystemProfileEntry entry;
+            if (i < profile_slots_.size()) {
+                const auto& slot = profile_slots_[i];
+                entry.name = slot.name;
+                entry.last_ms = slot.last_ms;
+                entry.total_ms = slot.total_ms;
+                entry.max_ms = slot.max_ms;
+                entry.run_count = slot.run_count;
+                entry.skip_count = slot.skip_count;
+            } else {
+                const char* nm = entries_[i].system->GetName();
+                entry.name = (nm != nullptr && nm[0] != '\0') ? nm : "<unnamed system>";
+            }
+            out.systems.push_back(std::move(entry));
+        }
+        return out;
+    }
+
+    // Runs OnCreate (once per system) then OnStart (for any unstarted system)
+    // in resolved execution order.
+    void Initialize(World& world) {
+        if (entries_.empty()) {
+            all_started_ = true;
+            return;
+        }
+        const ExecGraph& graph = BuildGraph(world);
+        for (std::size_t i : graph.serial_order) {
+            if (!entries_[i].created) {
+                entries_[i].system->OnCreate(world);
+                entries_[i].created = true;
+                init_order_.push_back(i);
+            }
+        }
+        for (std::size_t i : graph.serial_order) {
+            if (!entries_[i].started) {
+                entries_[i].system->OnStart(world);
+                entries_[i].started = true;
+            }
+        }
+        all_started_ = true;
+    }
+
+    // Runs OnStop for all started systems (reverse initialization order),
+    // allowing restart on the next Initialize or Run without re-calling OnCreate.
+    void Stop(World& world) {
+        std::exception_ptr first_error;
+        for (auto it = init_order_.rbegin(); it != init_order_.rend(); ++it) {
+            const std::size_t i = *it;
+            if (entries_[i].started) {
+                entries_[i].started = false;
+                try {
+                    entries_[i].system->OnStop(world);
+                } catch (...) {
+                    if (!first_error) first_error = std::current_exception();
+                }
+            }
+        }
+        all_started_ = false;
+        if (first_error) {
+            std::rethrow_exception(first_error);
+        }
+    }
+
+    // Runs OnStop for started systems and then OnDestroy for created systems
+    // (reverse initialization order). Safe to call multiple times.
+    void Shutdown(World& world) {
+        std::exception_ptr first_error;
+        try {
+            Stop(world);
+        } catch (...) {
+            first_error = std::current_exception();
+        }
+        for (auto it = init_order_.rbegin(); it != init_order_.rend(); ++it) {
+            const std::size_t i = *it;
+            if (entries_[i].created) {
+                entries_[i].created = false;
+                try {
+                    entries_[i].system->OnDestroy(world);
+                } catch (...) {
+                    if (!first_error) first_error = std::current_exception();
+                }
+            }
+        }
+        init_order_.clear();
+        all_started_ = false;
+        if (first_error) {
+            std::rethrow_exception(first_error);
+        }
+    }
+
+    // Builds the dependency graph, lazily initializes unstarted systems, and
+    // executes all systems. Independent systems run in parallel on the active
+    // ThreadPool or external executor.
     void Run(World& world) {
         RunImpl(world, true);
     }
 
-    // Same as Run but executes everything sequentially in dependency order.
+    // Same as Run but executes everything sequentially on the calling thread.
     void RunSingleThreaded(World& world) {
         RunImpl(world, false);
     }
 
 private:
+    struct GroupDescriptor {
+        std::size_t id = 0;
+        const char* name = "";
+    };
+
+    struct SystemEntry {
+        std::unique_ptr<ISystem> system;
+        bool created = false;
+        bool started = false;
+        bool has_require_for_update = false;
+    };
+
     struct SystemDeps {
         std::vector<std::size_t> reads;
         std::vector<std::size_t> writes;
     };
 
-    // Resolved execution plan, cached until the system set changes.
+    enum class EdgeKind {
+        GroupBoundary,
+        UpdateBefore,
+        UpdateAfter,
+        ComponentDataflow,
+        ResourceDataflow
+    };
+
+    struct EdgeReason {
+        std::size_t to = 0;
+        EdgeKind kind = EdgeKind::ComponentDataflow;
+        std::size_t detail_a = 0;
+        std::size_t detail_b = 0;
+    };
+
+    // Cache-line-isolated profiling counters to eliminate false sharing under parallel runs.
+    struct alignas(64) ProfileSlot {
+        double last_ms = 0.0;
+        double total_ms = 0.0;
+        double max_ms = 0.0;
+        std::uint64_t run_count = 0;
+        std::uint64_t skip_count = 0;
+        std::string name;
+    };
+
+    // Resolved execution plan, cached until the system/group set changes.
     struct ExecGraph {
         std::size_t n = 0;
         // dependents[i]: systems that must run after i (one entry per edge).
@@ -124,29 +408,91 @@ private:
         std::vector<std::size_t> start;
         // Precomputed topological execution order for zero-allocation serial runs.
         std::vector<std::size_t> serial_order;
+        // Precomputed topological waves for external ITaskExecutor::Dispatch.
+        std::vector<std::vector<std::size_t>> levels;
+        // True if any system in the graph declares RequireForUpdate.
+        bool any_require_for_update = false;
     };
 
-    // Resolves Reads/Writes, builds and caches the graph. Throws (and leaves
-    // the cache dirty, so the failure is reported on every Run) when the
-    // declarations contain a genuine cycle or reference unregistered
-    // components.
+    void EnsureProfileSlots() {
+        if (profile_slots_.size() != entries_.size()) {
+            profile_slots_.resize(entries_.size());
+            for (std::size_t i = 0; i < entries_.size(); ++i) {
+                if (profile_slots_[i].name.empty()) {
+                    const char* nm = entries_[i].system->GetName();
+                    profile_slots_[i].name =
+                        (nm != nullptr && nm[0] != '\0') ? nm : "<unnamed system>";
+                }
+            }
+        }
+    }
+
+    void ExecuteSystem(World& world, std::size_t i, bool profile_run) {
+        if (entries_[i].has_require_for_update && !entries_[i].system->ShouldUpdate(world)) {
+            if (profile_run) {
+                profile_slots_[i].last_ms = 0.0;
+                ++profile_slots_[i].skip_count;
+            }
+            return;
+        }
+        if (profile_run) {
+            struct SystemProfileGuard {
+                ProfileSlot& slot;
+                std::chrono::steady_clock::time_point start;
+                ~SystemProfileGuard() noexcept {
+                    const auto end = std::chrono::steady_clock::now();
+                    const double ms =
+                        std::chrono::duration<double, std::milli>(end - start).count();
+                    slot.last_ms = ms;
+                    slot.total_ms += ms;
+                    if (ms > slot.max_ms) {
+                        slot.max_ms = ms;
+                    }
+                    ++slot.run_count;
+                }
+            };
+            SystemProfileGuard guard{profile_slots_[i], std::chrono::steady_clock::now()};
+            entries_[i].system->Execute(world);
+            return;
+        }
+        entries_[i].system->Execute(world);
+    }
+
+    // Resolves Reads/Writes, SystemGroups, and UpdateBefore/UpdateAfter,
+    // builds and caches the graph. Throws EkitException (a std::runtime_error)
+    // and leaves the cache dirty when declarations contain a cycle or
+    // reference unregistered components/resources.
     const ExecGraph& BuildGraph(World& world) {
         if (!graph_dirty_ && cached_world_id_ == world.WorldId()) {
             return *graph_;
         }
 
-        const std::size_t n = systems_.size();
+        const std::size_t n = entries_.size();
         ExecGraph graph;
         graph.n = n;
 
-        // Resolve declared component & resource dependencies into a unified key space.
+        // Validate RequireForUpdate types and resolve component & resource deps.
+        // Any RequireForUpdate component not already in Writes is merged into
+        // Reads so writers/enablers are ordered before systems requiring it.
         std::vector<std::vector<ComponentTypeId>> comp_reads(n), comp_writes(n);
         std::vector<std::vector<ResourceTypeId>> res_reads(n), res_writes(n);
+        std::vector<ComponentTypeId> req_ids;
         ComponentTypeId max_cid = 0;
         ResourceTypeId max_rid = 0;
         for (std::size_t i = 0; i < n; ++i) {
-            systems_[i]->GetDependencies(world, comp_reads[i], comp_writes[i]);
-            systems_[i]->GetResourceDependencies(world, res_reads[i], res_writes[i]);
+            entries_[i].system->GetDependencies(world, comp_reads[i], comp_writes[i]);
+            entries_[i].system->GetResourceDependencies(world, res_reads[i], res_writes[i]);
+            if (entries_[i].has_require_for_update) {
+                graph.any_require_for_update = true;
+                entries_[i].system->ValidateRequirements(world);
+                req_ids.clear();
+                entries_[i].system->GetRequirementIds(world, req_ids);
+                for (ComponentTypeId cid : req_ids) {
+                    if (std::find(comp_writes[i].begin(), comp_writes[i].end(), cid) == comp_writes[i].end()) {
+                        comp_reads[i].push_back(cid);
+                    }
+                }
+            }
             for (ComponentTypeId c : comp_reads[i]) if (c > max_cid) max_cid = c;
             for (ComponentTypeId c : comp_writes[i]) if (c > max_cid) max_cid = c;
             for (ResourceTypeId r : res_reads[i]) if (r > max_rid) max_rid = r;
@@ -179,10 +525,12 @@ private:
             for (std::size_t c : deps[i].writes) writers_of[c].push_back(i);
         }
 
-        // Bit-matrix for O(1) edge presence check + adjacency lists for traversal.
+        // Bit-matrix for O(1) edge presence check + adjacency lists + edge reasons.
         const std::size_t words = (n + 63) / 64;
         std::vector<std::uint64_t> edge_bits(n * words, 0);
         std::vector<std::vector<std::size_t>> adj(n);
+        std::vector<std::vector<EdgeReason>> adj_reasons(n);
+
         auto has_edge = [&](std::size_t u, std::size_t v) -> bool {
             return (edge_bits[u * words + (v / 64)] & (std::uint64_t{1} << (v % 64))) != 0;
         };
@@ -194,10 +542,145 @@ private:
                 adj[u].push_back(v);
             }
         };
+        auto add_hard_edge = [&](std::size_t u, std::size_t v, EdgeKind kind,
+                                 std::size_t detail_a, std::size_t detail_b) {
+            const std::size_t idx = u * words + (v / 64);
+            const std::uint64_t bit = std::uint64_t{1} << (v % 64);
+            if ((edge_bits[idx] & bit) == 0) {
+                edge_bits[idx] |= bit;
+                adj[u].push_back(v);
+                adj_reasons[u].push_back(EdgeReason{v, kind, detail_a, detail_b});
+            }
+        };
 
+        // 1) SystemGroup boundaries: build deterministic group rank order.
+        std::vector<GroupDescriptor> group_order = explicit_groups_;
+        std::vector<std::size_t> group_rank(n, 0);
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::size_t gid = entries_[i].system->GetGroupTypeId();
+            std::size_t rank = group_order.size();
+            for (std::size_t g = 0; g < group_order.size(); ++g) {
+                if (group_order[g].id == gid) {
+                    rank = g;
+                    break;
+                }
+            }
+            if (rank == group_order.size()) {
+                group_order.push_back(GroupDescriptor{gid, entries_[i].system->GetGroupName()});
+            }
+            group_rank[i] = rank;
+        }
+
+        if (group_order.size() > 1) {
+            std::vector<std::vector<std::size_t>> systems_in_group(group_order.size());
+            for (std::size_t i = 0; i < n; ++i) {
+                systems_in_group[group_rank[i]].push_back(i);
+            }
+            std::vector<std::size_t> present_groups;
+            present_groups.reserve(group_order.size());
+            for (std::size_t g = 0; g < group_order.size(); ++g) {
+                if (!systems_in_group[g].empty()) {
+                    present_groups.push_back(g);
+                }
+            }
+            for (std::size_t k = 0; k + 1 < present_groups.size(); ++k) {
+                const std::size_t g_prev = present_groups[k];
+                const std::size_t g_next = present_groups[k + 1];
+                for (std::size_t u : systems_in_group[g_prev]) {
+                    for (std::size_t v : systems_in_group[g_next]) {
+                        add_hard_edge(u, v, EdgeKind::GroupBoundary, g_prev, g_next);
+                    }
+                }
+            }
+        }
+
+        // 2) Explicit UpdateBefore / UpdateAfter hard edges.
+        std::unordered_map<std::size_t, std::vector<std::size_t>> systems_of_type;
+        systems_of_type.reserve(n);
+        std::vector<std::size_t> scratch_ids;
+        for (std::size_t i = 0; i < n; ++i) {
+            scratch_ids.clear();
+            entries_[i].system->GetSystemTypeIds(scratch_ids);
+            for (std::size_t tid : scratch_ids) {
+                systems_of_type[tid].push_back(i);
+            }
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            scratch_ids.clear();
+            entries_[i].system->GetUpdateBefore(scratch_ids);
+            for (std::size_t target_tid : scratch_ids) {
+                if (auto it = systems_of_type.find(target_tid); it != systems_of_type.end()) {
+                    for (std::size_t j : it->second) {
+                        add_hard_edge(i, j, EdgeKind::UpdateBefore, 0, 0);
+                    }
+                }
+            }
+            scratch_ids.clear();
+            entries_[i].system->GetUpdateAfter(scratch_ids);
+            for (std::size_t target_tid : scratch_ids) {
+                if (auto it = systems_of_type.find(target_tid); it != systems_of_type.end()) {
+                    for (std::size_t j : it->second) {
+                        add_hard_edge(j, i, EdgeKind::UpdateAfter, 0, 0);
+                    }
+                }
+            }
+        }
+
+        // 3) Hard dataflow edges (Dependency order: writer before reader, excluding shared RMW ties).
+        if (order_ == ScheduleOrder::Dependency) {
+            for (std::size_t c = 0; c < total_slots; ++c) {
+                const auto& ws = writers_of[c];
+                const auto& rs = readers_of[c];
+                if (ws.empty() || rs.empty()) continue;
+                const bool is_resource = c >= comp_slots;
+                const EdgeKind kind =
+                    is_resource ? EdgeKind::ResourceDataflow : EdgeKind::ComponentDataflow;
+                const std::size_t raw_id = is_resource ? (c - comp_slots) : c;
+                for (std::size_t i : ws) {
+                    const bool i_reads =
+                        std::binary_search(deps[i].reads.begin(), deps[i].reads.end(), c);
+                    for (std::size_t j : rs) {
+                        if (i == j) continue;
+                        if (i_reads &&
+                            std::binary_search(deps[j].writes.begin(), deps[j].writes.end(), c)) {
+                            continue;
+                        }
+                        add_hard_edge(i, j, kind, raw_id, 0);
+                    }
+                }
+            }
+        }
+
+        // Validate acyclicity of all hard edges via Kahn's algorithm and build
+        // initial topological order + rank table.
+        std::vector<std::size_t> indeg(n, 0);
+        for (std::size_t u = 0; u < n; ++u) {
+            for (std::size_t v : adj[u]) ++indeg[v];
+        }
+        std::queue<std::size_t> q;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (indeg[i] == 0) q.push(i);
+        }
+        std::vector<std::size_t> topo_order;
+        topo_order.reserve(n);
+        std::vector<std::size_t> topo_rank(n, 0);
+        while (!q.empty()) {
+            const std::size_t u = q.front();
+            q.pop();
+            topo_rank[u] = topo_order.size();
+            topo_order.push_back(u);
+            for (std::size_t v : adj[u]) {
+                if (--indeg[v] == 0) q.push(v);
+            }
+        }
+        if (topo_order.size() != n) {
+            ThrowCycleError(world, adj, adj_reasons, indeg, group_order);
+        }
+
+        // 4) Soft conflict edges (tie-broken by registration order via Pearce-Kelly
+        // dynamic topological maintenance without contradicting hard edges).
+        std::vector<std::pair<std::size_t, std::size_t>> soft_edges;
         if (order_ == ScheduleOrder::Registration) {
-            // Every conflicting pair (i, j) with i < j gets edge i -> j.
-            // Strictly forward in registration order, so always acyclic.
             for (std::size_t c = 0; c < total_slots; ++c) {
                 const auto& ws = writers_of[c];
                 const auto& rs = readers_of[c];
@@ -205,72 +688,27 @@ private:
                 for (std::size_t wi = 0; wi < ws.size(); ++wi) {
                     const std::size_t i = ws[wi];
                     for (std::size_t wj = wi + 1; wj < ws.size(); ++wj) {
-                        add_edge(i, ws[wj]);
+                        if (!has_edge(i, ws[wj])) {
+                            soft_edges.emplace_back(i, ws[wj]);
+                        }
                     }
                     auto rit = std::upper_bound(rs.begin(), rs.end(), i);
                     for (; rit != rs.end(); ++rit) {
-                        add_edge(i, *rit);
+                        if (!has_edge(i, *rit)) {
+                            soft_edges.emplace_back(i, *rit);
+                        }
                     }
                 }
                 for (std::size_t r : rs) {
                     auto wit = std::upper_bound(ws.begin(), ws.end(), r);
                     for (; wit != ws.end(); ++wit) {
-                        add_edge(r, *wit);
+                        if (!has_edge(r, *wit)) {
+                            soft_edges.emplace_back(r, *wit);
+                        }
                     }
                 }
             }
         } else {
-            // Hard dataflow edges: writer before reader (excluding shared RMW ties).
-            for (std::size_t c = 0; c < total_slots; ++c) {
-                const auto& ws = writers_of[c];
-                const auto& rs = readers_of[c];
-                if (ws.empty() || rs.empty()) continue;
-                const std::size_t cid = c;
-                for (std::size_t i : ws) {
-                    const bool i_reads = std::binary_search(deps[i].reads.begin(), deps[i].reads.end(), cid);
-                    for (std::size_t j : rs) {
-                        if (i == j) continue;
-                        if (i_reads &&
-                            std::binary_search(deps[j].writes.begin(), deps[j].writes.end(), cid)) {
-                            continue;
-                        }
-                        add_edge(i, j);
-                    }
-                }
-            }
-
-            // Validate acyclicity of hard edges via Kahn's algorithm and build
-            // initial topological order + rank table.
-            std::vector<std::size_t> indeg(n, 0);
-            for (std::size_t u = 0; u < n; ++u) {
-                for (std::size_t v : adj[u]) ++indeg[v];
-            }
-            std::queue<std::size_t> q;
-            for (std::size_t i = 0; i < n; ++i) {
-                if (indeg[i] == 0) q.push(i);
-            }
-            std::vector<std::size_t> topo_order;
-            topo_order.reserve(n);
-            std::vector<std::size_t> topo_rank(n, 0);
-            while (!q.empty()) {
-                const std::size_t u = q.front();
-                q.pop();
-                topo_rank[u] = topo_order.size();
-                topo_order.push_back(u);
-                for (std::size_t v : adj[u]) {
-                    if (--indeg[v] == 0) q.push(v);
-                }
-            }
-            if (topo_order.size() != n) {
-                throw EkitException(
-                    "ekit: Scheduler detected a genuine dependency conflict: the "
-                    "Reads/Writes declarations form a cycle. Review the declarations "
-                    "of your systems.");
-            }
-
-            // Collect soft writer-writer tie-breaker pairs (i < j) in canonical
-            // registration order (matching the i = 0..n-1, j = i+1..n-1 loop).
-            std::vector<std::pair<std::size_t, std::size_t>> soft_edges;
             for (std::size_t c = 0; c < total_slots; ++c) {
                 const auto& ws = writers_of[c];
                 if (ws.size() < 2) continue;
@@ -282,90 +720,90 @@ private:
                     }
                 }
             }
-            std::sort(soft_edges.begin(), soft_edges.end());
-            soft_edges.erase(std::unique(soft_edges.begin(), soft_edges.end()), soft_edges.end());
+        }
 
-            // Dynamic topological maintenance (Pearce-Kelly):
-            // - Forward edge (topo_rank[i] < topo_rank[j]): safe in O(1).
-            // - Backward edge (topo_rank[i] > topo_rank[j]): bounded DFS from j
-            //   within rank <= topo_rank[i]. If i is unreachable, add edge and
-            //   shift the affected rank slice to preserve a valid topological order.
-            std::vector<std::uint32_t> visited(n, 0);
-            std::uint32_t stamp = 0;
-            std::vector<std::size_t> stack;
-            std::vector<std::size_t> delta_f; // nodes reachable from j with rank <= rank[i]
-            std::vector<std::size_t> delta_b; // non-reachable nodes in [rank[j], rank[i]]
+        std::sort(soft_edges.begin(), soft_edges.end());
+        soft_edges.erase(std::unique(soft_edges.begin(), soft_edges.end()), soft_edges.end());
 
-            for (const auto& [i, j] : soft_edges) {
-                if (has_edge(i, j)) continue;
-                const std::size_t ri = topo_rank[i];
-                const std::size_t rj = topo_rank[j];
-                if (ri < rj) {
-                    add_edge(i, j);
-                    continue;
-                }
+        // Dynamic topological maintenance (Pearce-Kelly):
+        // - Forward edge (topo_rank[i] < topo_rank[j]): safe in O(1).
+        // - Backward edge (topo_rank[i] > topo_rank[j]): bounded DFS from j
+        //   within rank <= topo_rank[i]. If i is unreachable, add edge and
+        //   shift the affected rank slice to preserve a valid topological order.
+        std::vector<std::uint32_t> visited(n, 0);
+        std::uint32_t stamp = 0;
+        std::vector<std::size_t> stack;
+        std::vector<std::size_t> delta_f; // nodes reachable from j with rank <= rank[i]
+        std::vector<std::size_t> delta_b; // non-reachable nodes in [rank[j], rank[i]]
 
-                // Bounded reachability search from j to i.
-                ++stamp;
-                if (stamp == 0) {
-                    std::fill(visited.begin(), visited.end(), 0);
-                    stamp = 1;
-                }
-                stack.clear();
-                delta_f.clear();
-                visited[j] = stamp;
-                stack.push_back(j);
-                bool creates_cycle = false;
-
-                while (!stack.empty()) {
-                    const std::size_t u = stack.back();
-                    stack.pop_back();
-                    delta_f.push_back(u);
-                    for (std::size_t v : adj[u]) {
-                        if (v == i) {
-                            creates_cycle = true;
-                            break;
-                        }
-                        if (topo_rank[v] < ri && visited[v] != stamp) {
-                            visited[v] = stamp;
-                            stack.push_back(v);
-                        }
-                    }
-                    if (creates_cycle) break;
-                }
-                if (creates_cycle) {
-                    continue;
-                }
-
+        for (const auto& [i, j] : soft_edges) {
+            if (has_edge(i, j)) continue;
+            const std::size_t ri = topo_rank[i];
+            const std::size_t rj = topo_rank[j];
+            if (ri < rj) {
                 add_edge(i, j);
+                continue;
+            }
 
-                // Reorder [rj, ri] in topo_order: unreached nodes first (including i),
-                // then reached nodes (including j), each preserving relative rank order.
-                delta_b.clear();
-                delta_f.clear();
-                for (std::size_t pos = rj; pos <= ri; ++pos) {
-                    const std::size_t node = topo_order[pos];
-                    if (visited[node] == stamp) {
-                        delta_f.push_back(node);
-                    } else {
-                        delta_b.push_back(node);
+            // Bounded reachability search from j to i.
+            ++stamp;
+            if (stamp == 0) {
+                std::fill(visited.begin(), visited.end(), 0);
+                stamp = 1;
+            }
+            stack.clear();
+            delta_f.clear();
+            visited[j] = stamp;
+            stack.push_back(j);
+            bool creates_cycle = false;
+
+            while (!stack.empty()) {
+                const std::size_t u = stack.back();
+                stack.pop_back();
+                for (std::size_t v : adj[u]) {
+                    if (v == i) {
+                        creates_cycle = true;
+                        break;
+                    }
+                    if (topo_rank[v] < ri && visited[v] != stamp) {
+                        visited[v] = stamp;
+                        stack.push_back(v);
                     }
                 }
-                std::size_t write_pos = rj;
-                for (std::size_t node : delta_b) {
-                    topo_order[write_pos] = node;
-                    topo_rank[node] = write_pos;
-                    ++write_pos;
+                if (creates_cycle) break;
+            }
+            if (creates_cycle) {
+                continue;
+            }
+
+            add_edge(i, j);
+
+            // Reorder [rj, ri] in topo_order: unreached nodes first (including i),
+            // then reached nodes (including j), each preserving relative rank order.
+            delta_b.clear();
+            delta_f.clear();
+            for (std::size_t pos = rj; pos <= ri; ++pos) {
+                const std::size_t node = topo_order[pos];
+                if (visited[node] == stamp) {
+                    delta_f.push_back(node);
+                } else {
+                    delta_b.push_back(node);
                 }
-                for (std::size_t node : delta_f) {
-                    topo_order[write_pos] = node;
-                    topo_rank[node] = write_pos;
-                    ++write_pos;
-                }
+            }
+            std::size_t write_pos = rj;
+            for (std::size_t node : delta_b) {
+                topo_order[write_pos] = node;
+                topo_rank[node] = write_pos;
+                ++write_pos;
+            }
+            for (std::size_t node : delta_f) {
+                topo_order[write_pos] = node;
+                topo_rank[node] = write_pos;
+                ++write_pos;
             }
         }
 
-        // Build final deterministic dependents, indegree, start, and cached serial_order.
+        // Build final deterministic dependents, indegree, start, serial_order, and levels.
         graph.dependents = std::move(adj);
         graph.indegree.assign(n, 0);
         for (std::size_t i = 0; i < n; ++i) {
@@ -380,16 +818,17 @@ private:
             }
         }
 
-        // Precompute exact Kahn serial execution order once so serial runs allocate nothing.
+        // Precompute exact serial execution order (registration-order tie-breaking)
+        // so steady-state serial runs allocate nothing.
         graph.serial_order.reserve(n);
         {
             std::vector<std::size_t> indegree = graph.indegree;
-            std::queue<std::size_t> ready;
+            std::priority_queue<std::size_t, std::vector<std::size_t>, std::greater<std::size_t>> ready;
             for (std::size_t i : graph.start) {
                 ready.push(i);
             }
             while (!ready.empty()) {
-                const std::size_t i = ready.front();
+                const std::size_t i = ready.top();
                 ready.pop();
                 graph.serial_order.push_back(i);
                 for (std::size_t j : graph.dependents[i]) {
@@ -400,27 +839,259 @@ private:
             }
         }
 
+        // Precompute topological wave levels for custom ITaskExecutor::Dispatch.
+        {
+            std::vector<std::size_t> indegree = graph.indegree;
+            std::vector<std::size_t> current = graph.start;
+            std::vector<std::size_t> next;
+            while (!current.empty()) {
+                next.clear();
+                for (std::size_t i : current) {
+                    for (std::size_t j : graph.dependents[i]) {
+                        if (--indegree[j] == 0) {
+                            next.push_back(j);
+                        }
+                    }
+                }
+                std::sort(next.begin(), next.end());
+                graph.levels.push_back(std::move(current));
+                current = std::move(next);
+            }
+        }
+
         graph_ = std::make_unique<ExecGraph>(std::move(graph));
         cached_world_id_ = world.WorldId();
         graph_dirty_ = false;
         return *graph_;
     }
 
-    void RunImpl(World& world, bool parallel) {
-        if (systems_.empty()) {
-            return;
-        }
-        const ExecGraph& graph = BuildGraph(world);
-        const std::size_t n = systems_.size();
+    [[noreturn]] void ThrowCycleError(
+        const World& world,
+        const std::vector<std::vector<std::size_t>>& adj,
+        const std::vector<std::vector<EdgeReason>>& adj_reasons,
+        const std::vector<std::size_t>& remaining_indeg,
+        const std::vector<GroupDescriptor>& group_order) const {
+        const std::size_t n = entries_.size();
+        // 3-color DFS over nodes remaining with indegree > 0 to extract an exact directed cycle.
+        std::vector<std::uint8_t> color(n, 0); // 0=unvisited, 1=active, 2=done
+        std::vector<std::size_t> path;
+        std::vector<std::size_t> pos_in_path(n, 0);
+        std::vector<std::size_t> cycle;
 
-        if (!parallel || thread_count_ <= 1 || n <= 1) {
-            for (std::size_t i : graph.serial_order) {
-                systems_[i]->Execute(world);
+        auto dfs = [&](auto&& self, std::size_t u) -> bool {
+            color[u] = 1;
+            pos_in_path[u] = path.size();
+            path.push_back(u);
+            for (std::size_t v : adj[u]) {
+                if (remaining_indeg[v] == 0) continue;
+                if (color[v] == 1) {
+                    for (std::size_t k = pos_in_path[v]; k < path.size(); ++k) {
+                        cycle.push_back(path[k]);
+                    }
+                    cycle.push_back(v);
+                    return true;
+                }
+                if (color[v] == 0 && self(self, v)) {
+                    return true;
+                }
             }
-            return;
+            path.pop_back();
+            color[u] = 2;
+            return false;
+        };
+
+        for (std::size_t i = 0; i < n; ++i) {
+            if (remaining_indeg[i] > 0 && color[i] == 0) {
+                if (dfs(dfs, i)) break;
+            }
         }
 
-        EnsurePool();
+        auto safe_name = [](const char* s, const char* fallback) -> const char* {
+            return (s != nullptr && s[0] != '\0') ? s : fallback;
+        };
+
+        auto describe_edge = [&](std::size_t u, std::size_t v) -> std::string {
+            for (const EdgeReason& r : adj_reasons[u]) {
+                if (r.to != v) continue;
+                switch (r.kind) {
+                    case EdgeKind::GroupBoundary:
+                        return std::string("group boundary (") +
+                               safe_name(group_order[r.detail_a].name, "<unnamed group>") +
+                               " -> " +
+                               safe_name(group_order[r.detail_b].name, "<unnamed group>") + ")";
+                    case EdgeKind::UpdateBefore:
+                        return "UpdateBefore";
+                    case EdgeKind::UpdateAfter:
+                        return "UpdateAfter";
+                    case EdgeKind::ComponentDataflow:
+                        return std::string("component '") +
+                               safe_name(world.GetComponentInfo(static_cast<ComponentTypeId>(r.detail_a)).name,
+                                         "<unnamed component>") +
+                               "' (writer -> reader)";
+                    case EdgeKind::ResourceDataflow:
+                        return std::string("resource '") +
+                               safe_name(world.GetResourceName(static_cast<ResourceTypeId>(r.detail_a)),
+                                         "<unnamed resource>") +
+                               "' (writer -> reader)";
+                }
+            }
+            return "dependency";
+        };
+
+        std::string msg = "ekit: Scheduler detected a cyclic dependency (cycle: ";
+        for (std::size_t k = 0; k < cycle.size(); ++k) {
+            if (k != 0) msg += " -> ";
+            msg += safe_name(entries_[cycle[k]].system->GetName(), "<unnamed system>");
+        }
+        msg += "). Conflict reasons: [";
+        for (std::size_t k = 0; k + 1 < cycle.size(); ++k) {
+            if (k != 0) msg += "; ";
+            msg += safe_name(entries_[cycle[k]].system->GetName(), "<unnamed system>");
+            msg += " -> ";
+            msg += safe_name(entries_[cycle[k + 1]].system->GetName(), "<unnamed system>");
+            msg += ": ";
+            msg += describe_edge(cycle[k], cycle[k + 1]);
+        }
+        msg += "]. Review SystemGroup, UpdateBefore/UpdateAfter, and Reads/Writes declarations.";
+        throw EkitException(std::move(msg));
+    }
+
+    void RunWithCustomExecutor(World& world, const ExecGraph& graph, bool profile_run) {
+        for (const auto& level : graph.levels) {
+            if (level.empty()) continue;
+            std::mutex error_mutex;
+            std::exception_ptr first_error;
+            const std::function<void(std::size_t)> task_fn = [&](std::size_t idx) {
+                try {
+                    ExecuteSystem(world, level[idx], profile_run);
+                } catch (...) {
+                    std::lock_guard<std::mutex> lock(error_mutex);
+                    if (!first_error) {
+                        first_error = std::current_exception();
+                    }
+                }
+            };
+            if (external_executor_) {
+                external_executor_->Dispatch(level.size(), task_fn);
+            } else {
+                executor_fn_(level.size(), task_fn);
+            }
+            if (first_error) {
+                std::rethrow_exception(first_error);
+            }
+        }
+    }
+
+    struct RunState {
+        Scheduler* scheduler = nullptr;
+        World* world = nullptr;
+        const ExecGraph* graph = nullptr;
+        ThreadPool* pool = nullptr;
+        bool profile_run = false;
+
+        std::atomic<std::size_t> in_flight{1}; // +1 held by caller during initial submission
+        std::atomic<bool> failed{false};
+        std::mutex ready_mutex;
+        std::deque<std::size_t> ready;
+        std::mutex done_mutex;
+        std::condition_variable done_cv;
+        std::mutex error_mutex;
+        std::exception_ptr first_error;
+
+        void FinishOne() {
+            if (in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                std::lock_guard<std::mutex> lock(done_mutex);
+                done_cv.notify_all();
+            }
+        }
+
+        void RecordError(std::exception_ptr err) {
+            if (!err) return;
+            failed.store(true, std::memory_order_release);
+            std::lock_guard<std::mutex> lock(error_mutex);
+            if (!first_error) {
+                first_error = std::move(err);
+            }
+        }
+
+        bool TryPopReady(std::size_t& out) {
+            std::lock_guard<std::mutex> lock(ready_mutex);
+            if (ready.empty()) return false;
+            out = ready.front();
+            ready.pop_front();
+            return true;
+        }
+
+        void ExecuteOne(std::size_t i, const std::shared_ptr<RunState>& self) {
+            // Skip downstream systems (indegree > 0) once any upstream system has failed.
+            if (graph->indegree[i] == 0 || !failed.load(std::memory_order_acquire)) {
+                bool this_failed = false;
+                try {
+                    scheduler->ExecuteSystem(*world, i, profile_run);
+                } catch (...) {
+                    this_failed = true;
+                    RecordError(std::current_exception());
+                }
+                // Only launch dependents when this system succeeded and the run has not failed.
+                if (!this_failed && !failed.load(std::memory_order_acquire)) {
+                    try {
+                        for (std::size_t j : graph->dependents[i]) {
+                            if (scheduler->run_indegree_[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                PushAndSubmit(j, self);
+                            }
+                        }
+                    } catch (...) {
+                        RecordError(std::current_exception());
+                    }
+                }
+            }
+            FinishOne();
+        }
+
+        bool TryRunOneReady(const std::shared_ptr<RunState>& self) {
+            std::size_t i = 0;
+            if (!TryPopReady(i)) return false;
+            ExecuteOne(i, self);
+            return true;
+        }
+
+        void PushAndSubmit(std::size_t i, const std::shared_ptr<RunState>& self) {
+            in_flight.fetch_add(1, std::memory_order_relaxed);
+            bool pushed = false;
+            try {
+                {
+                    std::lock_guard<std::mutex> lock(ready_mutex);
+                    ready.push_back(i);
+                    pushed = true;
+                }
+                pool->Submit([state = self] {
+                    state->TryRunOneReady(state);
+                });
+            } catch (...) {
+                if (pushed) {
+                    bool removed = false;
+                    {
+                        std::lock_guard<std::mutex> lock(ready_mutex);
+                        auto it = std::find(ready.begin(), ready.end(), i);
+                        if (it != ready.end()) {
+                            ready.erase(it);
+                            removed = true;
+                        }
+                    }
+                    if (removed) {
+                        FinishOne();
+                    }
+                } else {
+                    FinishOne();
+                }
+                throw;
+            }
+        }
+    };
+
+    void RunWithThreadPool(World& world, const ExecGraph& graph, ThreadPool& active_pool,
+                           bool profile_run) {
+        const std::size_t n = entries_.size();
 
         // Reuse the atomic indegree buffer across runs of the same/smaller size.
         if (run_indegree_cap_ < n) {
@@ -430,48 +1101,144 @@ private:
         for (std::size_t i = 0; i < n; ++i) {
             run_indegree_[i].store(graph.indegree[i], std::memory_order_relaxed);
         }
-        std::mutex error_mutex;
-        std::exception_ptr first_error;
 
-        std::function<void(std::size_t)> launch = [&](std::size_t i) {
-            pool_->Submit([&, i] {
-                std::exception_ptr error;
-                try {
-                    systems_[i]->Execute(world);
-                } catch (...) {
-                    error = std::current_exception();
-                }
-                if (error) {
-                    std::lock_guard<std::mutex> lock(error_mutex);
-                    if (!first_error) {
-                        first_error = error;
-                    }
-                }
-                // A dependent becomes runnable exactly once (its indegree
-                // hits zero on its last prerequisite's completion).
-                for (std::size_t j : graph.dependents[i]) {
-                    if (run_indegree_[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                        launch(j);
-                    }
-                }
-            });
-        };
+        // Heap-allocated RunState shared with submitted tasks so done_mutex/done_cv
+        // remain alive until the last worker finishes notify_all(), and so nested
+        // pool workers can always drain this run's ready queue unconditionally.
+        auto state = std::make_shared<RunState>();
+        state->scheduler = this;
+        state->world = &world;
+        state->graph = &graph;
+        state->pool = &active_pool;
+        state->profile_run = profile_run;
 
         std::exception_ptr submit_error;
         try {
-            for (std::size_t i : graph.start) launch(i);
+            for (std::size_t i : graph.start) {
+                state->PushAndSubmit(i, state);
+            }
         } catch (...) {
+            state->failed.store(true, std::memory_order_release);
             submit_error = std::current_exception();
         }
-        // The scheduler owns this pool. Its pending count includes each
-        // running parent until all its successful child submissions finish queuing.
-        pool_->WaitAll();
-        auto worker_error = pool_->TakeError();
-        if (submit_error) std::rethrow_exception(submit_error);
-        if (worker_error) std::rethrow_exception(worker_error);
-        if (first_error) {
-            std::rethrow_exception(first_error);
+        state->FinishOne(); // release caller's initial submission guard
+
+        if (active_pool.IsWorkerThread()) {
+            // Guaranteed self-progress regardless of detail::help_depth: always
+            // drain this RunState's ready queue first before falling back to
+            // bounded helping of unrelated pool tasks.
+            while (state->in_flight.load(std::memory_order_acquire) != 0) {
+                if (state->TryRunOneReady(state)) {
+                    continue;
+                }
+                if (detail::help_depth < detail::kMaxHelpDepth) {
+                    ++detail::help_depth;
+                    const bool ran = active_pool.TryRunOne();
+                    --detail::help_depth;
+                    if (ran) {
+                        continue;
+                    }
+                }
+                std::this_thread::yield();
+            }
+        } else {
+            std::unique_lock<std::mutex> lock(state->done_mutex);
+            state->done_cv.wait(lock, [&] {
+                return state->in_flight.load(std::memory_order_acquire) == 0;
+            });
         }
+
+        if (submit_error) std::rethrow_exception(submit_error);
+        if (state->first_error) std::rethrow_exception(state->first_error);
+    }
+
+    void RunImpl(World& world, bool parallel) {
+        if (entries_.empty()) {
+            return;
+        }
+
+        struct RunActiveGuard {
+            std::atomic<bool>& flag;
+            explicit RunActiveGuard(std::atomic<bool>& f) : flag(f) {
+                bool expected = false;
+                if (!flag.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+                    throw EkitException(
+                        "ekit: Scheduler::Run() cannot be invoked concurrently or re-entrantly.");
+                }
+            }
+            ~RunActiveGuard() noexcept {
+                flag.store(false, std::memory_order_release);
+            }
+        };
+        RunActiveGuard run_guard(in_run_);
+
+        const ExecGraph& graph = BuildGraph(world);
+        if (!all_started_) {
+            Initialize(world);
+        }
+        const std::size_t n = entries_.size();
+
+        struct FrameProfileGuard {
+            Scheduler* self = nullptr;
+            std::chrono::steady_clock::time_point start{};
+            ~FrameProfileGuard() noexcept {
+                if (self != nullptr) {
+                    const auto end = std::chrono::steady_clock::now();
+                    const double ms = std::chrono::duration<double, std::milli>(end - start).count();
+                    self->total_frame_ms_ += ms;
+                    ++self->profiled_frames_;
+                }
+            }
+        };
+
+        // Snapshot profiling_enabled_ once per Run so mid-frame EnableProfiling()
+        // never causes OOB writes or data races (takes effect cleanly on next Run).
+        const bool profile_run = profiling_enabled_.load(std::memory_order_acquire);
+        FrameProfileGuard frame_guard;
+        if (profile_run) {
+            EnsureProfileSlots();
+            frame_guard.self = this;
+            frame_guard.start = std::chrono::steady_clock::now();
+        }
+
+        if (!parallel) {
+            if (!profile_run && !graph.any_require_for_update) {
+                for (std::size_t i : graph.serial_order) {
+                    entries_[i].system->Execute(world);
+                }
+                return;
+            }
+            for (std::size_t i : graph.serial_order) {
+                ExecuteSystem(world, i, profile_run);
+            }
+            return;
+        }
+
+        if (external_executor_ || executor_fn_) {
+            RunWithCustomExecutor(world, graph, profile_run);
+            return;
+        }
+
+        const std::size_t workers = external_pool_ ? external_pool_->ThreadCount() : thread_count_;
+        if (workers <= 1 || n <= 1) {
+            if (!profile_run && !graph.any_require_for_update) {
+                for (std::size_t i : graph.serial_order) {
+                    entries_[i].system->Execute(world);
+                }
+                return;
+            }
+            for (std::size_t i : graph.serial_order) {
+                ExecuteSystem(world, i, profile_run);
+            }
+            return;
+        }
+
+        ThreadPool* active_pool = external_pool_;
+        if (!active_pool) {
+            EnsurePool();
+            active_pool = pool_.get();
+        }
+        RunWithThreadPool(world, graph, *active_pool, profile_run);
     }
 
     void EnsurePool() {
@@ -480,13 +1247,25 @@ private:
         }
     }
 
-    std::vector<std::unique_ptr<ISystem>> systems_;
+    std::vector<SystemEntry> entries_;
+    std::vector<std::size_t> init_order_;
+    std::vector<GroupDescriptor> explicit_groups_;
     std::unique_ptr<ThreadPool> pool_;
+    ThreadPool* external_pool_ = nullptr;
+    ITaskExecutor* external_executor_ = nullptr;
+    DispatchFn executor_fn_;
+    std::size_t custom_worker_count_ = 0;
     std::unique_ptr<ExecGraph> graph_;
     std::unique_ptr<std::atomic<std::size_t>[]> run_indegree_;
     std::size_t run_indegree_cap_ = 0;
     std::uint64_t cached_world_id_ = 0;
     bool graph_dirty_ = true;
+    bool all_started_ = false;
+    std::atomic<bool> in_run_{false};
+    std::atomic<bool> profiling_enabled_{EKIT_ENABLE_PROFILING != 0};
+    std::vector<ProfileSlot> profile_slots_;
+    double total_frame_ms_ = 0.0;
+    std::uint64_t profiled_frames_ = 0;
     std::size_t thread_count_;
     ScheduleOrder order_;
 };

@@ -14,6 +14,8 @@
 // inside a nested run may also drain queued tasks to keep the pool moving,
 // with a per-thread recursion cap so one deep chain cannot blow the stack.
 
+#include "core.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
@@ -33,6 +35,31 @@ namespace ekit {
 
 class ThreadPool;
 
+// ---------------------------------------------------------------------------
+// External task executor interface & parallel scheduling options
+// ---------------------------------------------------------------------------
+
+// Abstract task executor allowing Scheduler to dispatch parallel waves onto an
+// engine-owned job system or custom thread pool.
+struct ITaskExecutor {
+    virtual ~ITaskExecutor() = default;
+    virtual std::size_t WorkerCount() const = 0;
+    virtual void Dispatch(std::size_t count, const std::function<void(std::size_t)>& fn) = 0;
+};
+
+// Scheduling policy for ParallelFor / Query::ForEachParallel.
+enum class ParallelScheduleMode {
+    Auto,          // Dynamic work-stealing chunks sized heuristically (clamped by min/max_batch_size)
+    FixedBatch,    // Fixed chunk size (min_batch_size or max_batch_size; defaults to 64)
+    Deterministic  // Static deterministic partitioning of [0, count) across workers
+};
+
+struct ParallelOptions {
+    std::size_t min_batch_size = 0;
+    std::size_t max_batch_size = 0;
+    ParallelScheduleMode mode = ParallelScheduleMode::Auto;
+};
+
 namespace detail {
 // Keep one owning job reference per queued drainer. The queue stores this
 // directly, so each worker needs no separately allocated callable.
@@ -43,6 +70,12 @@ struct ParallelWork {
 
 template<typename Index, typename F>
 void ParallelFor(ThreadPool& pool, Index count, F&& fn);
+
+template<typename Index, typename F>
+void ParallelFor(ThreadPool& pool, Index count, F&& fn, ParallelOptions options);
+
+template<typename Index, typename F>
+void RunParallelJob(ThreadPool& pool, std::size_t n, std::size_t chunk, F&& fn);
 
 // The pool a thread is currently running tasks for (null for external
 // threads), and the current nested task-running depth. Lets ParallelFor
@@ -122,6 +155,24 @@ public:
         return true;
     }
 
+    // Helps execute pending queued tasks until `done()` becomes true. Safe to
+    // call from one of this pool's worker threads when waiting on a sub-batch
+    // or nested task group (prevents deadlock under nested parallelism).
+    template<typename Pred>
+    void HelpWait(Pred&& done) {
+        while (!done()) {
+            if (detail::help_depth < detail::kMaxHelpDepth) {
+                ++detail::help_depth;
+                const bool ran = TryRunOne();
+                --detail::help_depth;
+                if (ran) {
+                    continue;
+                }
+            }
+            std::this_thread::yield();
+        }
+    }
+
     // Returns and clears the first captured exception, if any.
     std::exception_ptr TakeError() {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -133,6 +184,12 @@ public:
 private:
     template<typename Index, typename F>
     friend void detail::ParallelFor(ThreadPool&, Index, F&&);
+
+    template<typename Index, typename F>
+    friend void detail::ParallelFor(ThreadPool&, Index, F&&, ParallelOptions);
+
+    template<typename Index, typename F>
+    friend void detail::RunParallelJob(ThreadPool&, std::size_t, std::size_t, F&&);
 
     template<typename... Args>
     void Enqueue(Args&&... args) {
@@ -346,6 +403,164 @@ void ParallelFor(ThreadPool& pool, Index count, F&& fn) {
     if (std::exception_ptr error = job->TakeError()) {
         std::rethrow_exception(error);
     }
+}
+
+template<typename Index, typename F>
+void RunParallelJob(ThreadPool& pool, std::size_t n, std::size_t chunk, F&& fn) {
+    auto invoke_job = [&](auto&& adapted_fn) {
+        const std::size_t workers = pool.ThreadCount();
+        auto job = std::make_shared<ParallelJob<std::decay_t<decltype(adapted_fn)>>>(
+            n, chunk, std::forward<decltype(adapted_fn)>(adapted_fn));
+        std::exception_ptr submit_error;
+        try {
+            const std::size_t helpers = (std::min)(workers - 1, job->chunks - 1);
+            for (std::size_t i = 0; i < helpers; ++i) {
+                pool.Enqueue(std::in_place_index<1>, job);
+            }
+        } catch (...) {
+            submit_error = std::current_exception();
+        }
+
+        if (pool.IsWorkerThread()) {
+            while (!job->Done()) {
+                if (job->RunOneChunk()) {
+                    continue;
+                }
+                if (help_depth < kMaxHelpDepth) {
+                    ++help_depth;
+                    const bool ran = pool.TryRunOne();
+                    --help_depth;
+                    if (ran) {
+                        continue;
+                    }
+                }
+                std::this_thread::yield();
+            }
+        } else {
+            job->RunUntilDrained();
+            job->WaitExternal();
+        }
+
+        if (submit_error) std::rethrow_exception(submit_error);
+        if (std::exception_ptr error = job->TakeError()) {
+            std::rethrow_exception(error);
+        }
+    };
+
+    if constexpr (std::is_same_v<Index, std::size_t>) {
+        invoke_job(std::forward<F>(fn));
+    } else {
+        invoke_job([f = std::forward<F>(fn)](std::size_t begin, std::size_t end) mutable {
+            f(static_cast<Index>(begin), static_cast<Index>(end));
+        });
+    }
+}
+
+// Configurable ParallelFor overload honoring ParallelOptions (min/max batch
+// clamping and Auto / FixedBatch / Deterministic scheduling modes).
+// Preserves full nested-parallelism safety when called from a pool worker.
+template<typename Index, typename F>
+void ParallelFor(ThreadPool& pool, Index count, F&& fn, ParallelOptions options) {
+    if (options.min_batch_size != 0 && options.max_batch_size != 0 &&
+        options.min_batch_size > options.max_batch_size) {
+        throw EkitException("ekit: ParallelOptions::min_batch_size cannot exceed max_batch_size.");
+    }
+
+    if (count <= 0) {
+        return;
+    }
+    const std::size_t n = static_cast<std::size_t>(count);
+
+    const std::size_t workers = pool.ThreadCount();
+    constexpr std::size_t kDefaultMinChunk = 64;
+
+    if (options.mode == ParallelScheduleMode::FixedBatch) {
+        const std::size_t batch =
+            options.min_batch_size != 0
+                ? options.min_batch_size
+                : (options.max_batch_size != 0 ? options.max_batch_size : kDefaultMinChunk);
+
+        if (workers <= 1 || n <= batch) {
+            for (std::size_t begin = 0; begin < n; begin += batch) {
+                const std::size_t end = begin + (std::min)(n - begin, batch);
+                fn(static_cast<Index>(begin), static_cast<Index>(end));
+            }
+            return;
+        }
+
+        RunParallelJob<Index>(pool, n, batch, std::forward<F>(fn));
+        return;
+    }
+
+    if (options.mode == ParallelScheduleMode::Deterministic) {
+        if (workers <= 1 || n <= 1) {
+            if (options.max_batch_size != 0 && n > options.max_batch_size) {
+                for (std::size_t begin = 0; begin < n; begin += options.max_batch_size) {
+                    const std::size_t end = begin + (std::min)(n - begin, options.max_batch_size);
+                    fn(static_cast<Index>(begin), static_cast<Index>(end));
+                }
+            } else {
+                fn(static_cast<Index>(0), count);
+            }
+            return;
+        }
+
+        // Deterministic static partitioning: partition [0, n) evenly across workers
+        // (overflow-safe ceiling division), then clamp by min/max_batch_size.
+        std::size_t chunk = n / workers + (n % workers != 0);
+        if (options.min_batch_size != 0) {
+            chunk = (std::max)(chunk, options.min_batch_size);
+        }
+        if (options.max_batch_size != 0) {
+            chunk = (std::min)(chunk, options.max_batch_size);
+        }
+        chunk = (std::max)(std::size_t{1}, chunk);
+
+        if (n <= chunk) {
+            fn(static_cast<Index>(0), count);
+            return;
+        }
+
+        RunParallelJob<Index>(pool, n, chunk, std::forward<F>(fn));
+        return;
+    }
+
+    // ParallelScheduleMode::Auto
+    if (workers <= 1 || n <= 1) {
+        if (options.max_batch_size != 0 && n > options.max_batch_size) {
+            for (std::size_t begin = 0; begin < n; begin += options.max_batch_size) {
+                const std::size_t end = begin + (std::min)(n - begin, options.max_batch_size);
+                fn(static_cast<Index>(begin), static_cast<Index>(end));
+            }
+        } else {
+            fn(static_cast<Index>(0), count);
+        }
+        return;
+    }
+
+    if (options.min_batch_size == 0 && options.max_batch_size == 0) {
+        if (n < workers * kDefaultMinChunk) {
+            fn(static_cast<Index>(0), count);
+            return;
+        }
+        const std::size_t chunk = (std::max)(kDefaultMinChunk, n / (workers * 4));
+        RunParallelJob<Index>(pool, n, chunk, std::forward<F>(fn));
+        return;
+    }
+
+    const std::size_t min_b = options.min_batch_size != 0 ? options.min_batch_size : kDefaultMinChunk;
+    std::size_t chunk = (std::max)(min_b, n / (workers * 4));
+    if (options.max_batch_size != 0) {
+        chunk = (std::min)(chunk, options.max_batch_size);
+    }
+    chunk = (std::max)(std::size_t{1}, chunk);
+
+    if (n <= chunk) {
+        fn(static_cast<Index>(0), count);
+        return;
+    }
+
+    RunParallelJob<Index>(pool, n, chunk, std::forward<F>(fn));
 }
 
 } // namespace detail

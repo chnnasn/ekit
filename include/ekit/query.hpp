@@ -35,12 +35,14 @@
 #include "entity.hpp"
 #include "component.hpp"
 #include "parallel.hpp"
+#include "diagnostics.hpp"
 
 #include <algorithm>
 #include <array>
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -619,6 +621,41 @@ std::array<ChangeVersion, N + 1> AppendVersion(const std::array<ChangeVersion, N
     return out;
 }
 
+template<typename List>
+struct AppendTypeNames;
+
+template<typename... Ts>
+struct AppendTypeNames<TypeList<Ts...>> {
+    static void Append(std::vector<std::string>& out) {
+        (out.emplace_back(ComponentNameOf<std::remove_const_t<Ts>>()), ...);
+    }
+};
+
+template<typename GroupsList>
+struct AppendAnyGroupNames;
+
+template<typename... Groups>
+struct AppendAnyGroupNames<TypeList<Groups...>> {
+    static void Append(std::vector<std::string>& out) {
+        if constexpr (sizeof...(Groups) == 1) {
+            (AppendTypeNames<Groups>::Append(out), ...);
+        } else if constexpr (sizeof...(Groups) > 1) {
+            auto append_group = [&]<typename... Ts>(std::type_identity<TypeList<Ts...>>) {
+                std::string group_str = "(";
+                std::size_t idx = 0;
+                auto add_one = [&](const char* name) {
+                    if (idx++ != 0) group_str += " | ";
+                    group_str += name;
+                };
+                (add_one(ComponentNameOf<std::remove_const_t<Ts>>()), ...);
+                group_str += ")";
+                out.push_back(std::move(group_str));
+            };
+            (append_group(std::type_identity<Groups>{}), ...);
+        }
+    }
+};
+
 } // namespace detail
 
 
@@ -840,6 +877,53 @@ public:
         return count;
     }
 
+    // Returns a diagnostic execution plan without evaluating any user predicate.
+    QueryExplainPlan Explain() const {
+        Prepare();
+        QueryExplainPlan plan;
+        detail::AppendTypeNames<RequiredList>::Append(plan.required);
+        detail::AppendTypeNames<RequiredTagsList>::Append(plan.required);
+        detail::AppendTypeNames<ExcludedList>::Append(plan.excluded);
+        detail::AppendAnyGroupNames<AnyGroupsList>::Append(plan.any_of);
+        detail::AppendTypeNames<OptionalList>::Append(plan.optional);
+        detail::AppendTypeNames<ChangedList>::Append(plan.changed);
+
+        plan.has_predicate = !kNoPredicate;
+        plan.has_enable_filter = kHasExplicitEnabled || kHasExplicitDisabled ||
+                                 kHasDefaultEnableCheck || kHasOptionalEnableMask;
+
+        auto sum_matched_rows = [&]() -> std::size_t {
+            std::size_t count = 0;
+            for (std::size_t aid : plan_->matched_aids) {
+                count += world_->Archetypes()[aid]->RowCount();
+            }
+            return count;
+        };
+
+        if (!has_sparse_) {
+            plan.driver = "Dense Archetypes";
+            plan.matched_archetypes = plan_->matched_aids.size();
+            plan.candidate_entities = sum_matched_rows();
+        } else if (all_sparse_) {
+            const IComponentStorage* driver = required_.Smallest();
+            plan.driver = driver != nullptr
+                              ? (std::string("Sparse Pool (") + driver->GetTypeName() + ")")
+                              : std::string("Sparse Pool");
+            plan.matched_archetypes = 0;
+            plan.candidate_entities = driver != nullptr ? driver->Size() : 0;
+        } else if (const IComponentStorage* driver = SmallestDriver()) {
+            plan.driver = std::string("Hybrid (Sparse Pool: ") + driver->GetTypeName() +
+                          " -> Archetype Filter)";
+            plan.matched_archetypes = plan_->matched_aids.size();
+            plan.candidate_entities = driver->Size();
+        } else {
+            plan.driver = "Hybrid (Dense Archetypes -> Sparse Filter)";
+            plan.matched_archetypes = plan_->matched_aids.size();
+            plan.candidate_entities = sum_matched_rows();
+        }
+        return plan;
+    }
+
     template<typename Visitor>
     void Visit(Visitor&& visit) const {
         ExecuteSerial([&](Entity e, const auto&, const auto&) {
@@ -872,6 +956,18 @@ public:
     void ForEachParallel(ThreadPool& pool, F&& func) const {
         RequireNoSlice("ForEachParallel");
         ExecuteParallel(pool, [&](Entity e, const auto& req, const auto& opt) {
+            detail::InvokeBound(func, e, req, opt);
+        });
+    }
+
+    template<typename F>
+    void ForEachParallel(ThreadPool& pool, F&& func, ParallelOptions options) const {
+        RequireNoSlice("ForEachParallel");
+        if (options.min_batch_size != 0 && options.max_batch_size != 0 &&
+            options.min_batch_size > options.max_batch_size) {
+            throw EkitException("ekit: ParallelOptions::min_batch_size cannot exceed max_batch_size.");
+        }
+        ExecuteParallelWithOptions(pool, options, [&](Entity e, const auto& req, const auto& opt) {
             detail::InvokeBound(func, e, req, opt);
         });
     }
@@ -1304,7 +1400,7 @@ private:
         if constexpr (kHasChanged) {
             changed_.Bind(world_, *cache);
             for (bool sp : changed_.is_sparse) {
-                if (!sp) all_sparse_ = false;
+                if (!sp) all_sparse = false;
             }
         }
         if constexpr (kHasExplicitEnabled) {
@@ -1617,8 +1713,8 @@ private:
         }
     }
 
-    template<typename F>
-    void ForEachArchetypeRangeParallel(ThreadPool& pool, F&& process) const {
+    template<typename Dispatch, typename F>
+    void ForEachArchetypeRangeParallelImpl(ThreadPool& pool, Dispatch&& dispatch, F&& process) const {
         struct Range { std::size_t end, aid; };
         std::vector<Range> ranges;
         std::size_t first = 0, total = 0;
@@ -1639,7 +1735,7 @@ private:
             if (!ranges.empty()) ranges.push_back({total, aid});
         }
         if (total == 0) return;
-        detail::ParallelFor(pool, total, [&](std::size_t begin, std::size_t end) {
+        dispatch(total, [&](std::size_t begin, std::size_t end) {
             if (ranges.empty()) {
                 process(first, begin, end);
                 return;
@@ -1656,15 +1752,23 @@ private:
         });
     }
 
-    template<typename Visitor>
-    void ExecuteParallel(ThreadPool& pool, Visitor&& visit) const {
+    template<typename F>
+    void ForEachArchetypeRangeParallel(ThreadPool& pool, F&& process) const {
+        ForEachArchetypeRangeParallelImpl(
+            pool,
+            [&](std::size_t total, auto&& fn) { detail::ParallelFor(pool, total, fn); },
+            std::forward<F>(process));
+    }
+
+    template<typename Dispatch, typename Visitor>
+    void ExecuteParallelImpl(ThreadPool& pool, Dispatch&& dispatch, Visitor&& visit) const {
         typename WorldT::VisitGuard guard(*world_);
         Prepare();
         if constexpr (kHasChanged) {
             if (!changed_.AnyWorldChange(changed_versions_)) return;
         }
         auto run = [&](std::size_t count, auto&& body) {
-            detail::ParallelFor(pool, count, [&](std::size_t begin, std::size_t end) {
+            dispatch(count, [&](std::size_t begin, std::size_t end) {
                 for (auto i = begin; i < end; ++i) body(i);
             });
         };
@@ -1672,7 +1776,7 @@ private:
             const bool check_default_enable = HasActiveDefaultEnableFilter();
             const bool need_state_check = kHasChanged || kHasExplicitEnabled ||
                                           kHasExplicitDisabled || check_default_enable;
-            ForEachArchetypeRangeParallel(pool, [&](std::size_t aid, std::size_t begin, std::size_t end) {
+            ForEachArchetypeRangeParallelImpl(pool, dispatch, [&](std::size_t aid, std::size_t begin, std::size_t end) {
                 auto& a = *world_->Archetypes()[aid];
                 const auto req_bases = required_.DenseColumns(a, aid);
                 const auto opt_bases = optional_.DenseColumns(a, aid);
@@ -1738,11 +1842,27 @@ private:
                 row_visit(index, world_->EntityArchetype(index), world_->EntityRow(index));
             });
         } else {
-            ForEachArchetypeRangeParallel(pool, [&](std::size_t aid, std::size_t begin, std::size_t end) {
+            ForEachArchetypeRangeParallelImpl(pool, dispatch, [&](std::size_t aid, std::size_t begin, std::size_t end) {
                 auto& a = *world_->Archetypes()[aid];
                 for (auto row = begin; row < end; ++row) row_visit(a.entities[row], aid, row);
             });
         }
+    }
+
+    template<typename Visitor>
+    void ExecuteParallel(ThreadPool& pool, Visitor&& visit) const {
+        ExecuteParallelImpl(
+            pool,
+            [&](std::size_t count, auto&& fn) { detail::ParallelFor(pool, count, fn); },
+            std::forward<Visitor>(visit));
+    }
+
+    template<typename Visitor>
+    void ExecuteParallelWithOptions(ThreadPool& pool, ParallelOptions options, Visitor&& visit) const {
+        ExecuteParallelImpl(
+            pool,
+            [&](std::size_t count, auto&& fn) { detail::ParallelFor(pool, count, fn, options); },
+            std::forward<Visitor>(visit));
     }
 
     template<typename List>
