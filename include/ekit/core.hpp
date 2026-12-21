@@ -33,6 +33,14 @@ using ComponentTypeId = std::uint32_t;
 
 inline constexpr ComponentTypeId kInvalidComponentTypeId = 0;
 
+// Runtime identifier of a registered World-level resource type.
+using ResourceTypeId = std::uint32_t;
+
+inline constexpr ResourceTypeId kInvalidResourceTypeId = 0;
+
+// Monotonically increasing change tracking version counter.
+using ChangeVersion = std::uint64_t;
+
 // ---------------------------------------------------------------------------
 // Exceptions
 // ---------------------------------------------------------------------------
@@ -102,6 +110,12 @@ inline std::atomic<std::size_t>& NextTypeId() {
 // worlds so that ComponentTypeIdOf<T> is globally consistent.
 inline std::atomic<ComponentTypeId>& NextComponentTypeId() {
     static std::atomic<ComponentTypeId> counter{1};
+    return counter;
+}
+
+// Process-wide resource type id counter.
+inline std::atomic<ResourceTypeId>& NextResourceTypeId() {
+    static std::atomic<ResourceTypeId> counter{1};
     return counter;
 }
 

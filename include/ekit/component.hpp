@@ -30,7 +30,7 @@
 namespace ekit {
 
 // Storage backend for a component type.
-enum class StorageKind { Dense, Sparse, Unregistered };
+enum class StorageKind { Dense, Sparse, Tag, SparseTag, Unregistered };
 
 struct StorageStatistics {
     StorageKind kind = StorageKind::Unregistered;
@@ -125,6 +125,226 @@ struct StableSparse<T, std::void_t<typename T::EkitStableSparse>> : std::true_ty
 #define EKIT_STABLE_SPARSE_COMPONENT(Type) \
     EKIT_COMPONENT(Type)                   \
     using EkitStableSparse = void
+
+// Zero-size Tag trait & macro. Tags store pure entity membership with zero
+// component byte storage. External types can specialize IsTag<T>.
+template<typename T, typename = void>
+struct IsTag : std::false_type {};
+
+template<typename T>
+struct IsTag<T, std::void_t<typename T::IsEkitTag>> : std::true_type {};
+
+#define EKIT_TAG(Type)                                                                                \
+    EKIT_COMPONENT(Type)                                                                              \
+    using IsEkitTag = void
+
+// Enableable component trait & macro. Opt in per component type so ordinary
+// components pay zero bitset memory and zero branch overhead.
+template<typename T, typename = void>
+struct IsEnableable : std::false_type {};
+
+template<typename T>
+struct IsEnableable<T, std::void_t<typename T::EkitEnableable>> : std::true_type {};
+
+#define EKIT_ENABLEABLE() using EkitEnableable = void
+
+// World-level Resource trait & macro (distinct from components).
+template<typename T, typename = void>
+struct IsResource : std::false_type {};
+
+template<typename T>
+struct IsResource<T, std::void_t<typename T::IsEkitResource>> : std::true_type {};
+
+#define EKIT_RESOURCE(Type)                                                                           \
+    using IsEkitResource = void;                                                                      \
+    static constexpr const char* GetResourceName() noexcept { return #Type; }
+
+namespace detail {
+
+template<typename T, typename = void>
+struct ResourceNameImpl {
+    static const char* Get() noexcept { return typeid(T).name(); }
+};
+
+template<typename T>
+struct ResourceNameImpl<T, std::void_t<decltype(T::GetResourceName())>> {
+    static constexpr const char* Get() noexcept { return T::GetResourceName(); }
+};
+
+template<typename T>
+std::atomic<ResourceTypeId>& ResourceTypeIdSlot() {
+    static std::atomic<ResourceTypeId> id{kInvalidResourceTypeId};
+    return id;
+}
+
+} // namespace detail
+
+template<typename T>
+constexpr const char* ResourceNameOf() noexcept {
+    return detail::ResourceNameImpl<std::remove_cvref_t<T>>::Get();
+}
+
+template<typename T>
+inline ResourceTypeId ResourceTypeIdOf() noexcept {
+    return detail::ResourceTypeIdSlot<std::remove_cvref_t<T>>().load(std::memory_order_acquire);
+}
+
+// Type-erased holder for a single World-level Resource instance.
+class IResourceStorage {
+public:
+    virtual ~IResourceStorage() = default;
+    virtual bool HasValue() const noexcept = 0;
+    virtual void Reset() noexcept = 0;
+    virtual const char* GetTypeName() const noexcept = 0;
+};
+
+template<typename T>
+class ResourceStorage final : public IResourceStorage {
+public:
+    bool HasValue() const noexcept override { return value_.has_value(); }
+    void Reset() noexcept override { value_.reset(); }
+    const char* GetTypeName() const noexcept override { return ResourceNameOf<T>(); }
+
+    template<typename... Args>
+    T& Emplace(Args&&... args) {
+        return value_.emplace(std::forward<Args>(args)...);
+    }
+
+    T* TryGet() noexcept { return value_ ? &(*value_) : nullptr; }
+    const T* TryGet() const noexcept { return value_ ? &(*value_) : nullptr; }
+
+    T& Get() {
+        if (!value_) {
+            throw EkitException(std::string("ekit: resource '") + ResourceNameOf<T>() +
+                                "' is currently not present in this World. Call world.SetResource<" +
+                                ResourceNameOf<T>() + ">() first.");
+        }
+        return *value_;
+    }
+
+    const T& Get() const {
+        if (!value_) {
+            throw EkitException(std::string("ekit: resource '") + ResourceNameOf<T>() +
+                                "' is currently not present in this World. Call world.SetResource<" +
+                                ResourceNameOf<T>() + ">() first.");
+        }
+        return *value_;
+    }
+
+private:
+    std::optional<T> value_;
+};
+
+// Compact entity-indexed bitset used for Enableable components (~12.2 KiB per 100k entities).
+class EnableBitSet {
+public:
+    void Set(EntityId index, bool enabled) {
+        const std::size_t word = static_cast<std::size_t>(index) / 64;
+        const std::uint64_t bit = std::uint64_t{1} << (index % 64);
+        if (word >= words_.size()) {
+            words_.resize(word + 1, 0);
+        }
+        if (enabled) {
+            words_[word] |= bit;
+        } else {
+            words_[word] &= ~bit;
+        }
+    }
+
+    bool Test(EntityId index) const noexcept {
+        const std::size_t word = static_cast<std::size_t>(index) / 64;
+        if (word >= words_.size()) return false;
+        return (words_[word] & (std::uint64_t{1} << (index % 64))) != 0;
+    }
+
+    void Clear() noexcept {
+        std::fill(words_.begin(), words_.end(), 0);
+        disabled_count_ = 0;
+    }
+
+    void TrimExcess() {
+        while (!words_.empty() && words_.back() == 0) {
+            words_.pop_back();
+        }
+        words_.shrink_to_fit();
+    }
+
+    std::size_t DisabledCount() const noexcept { return disabled_count_; }
+    void IncrementDisabled() noexcept { ++disabled_count_; }
+    void DecrementDisabled() noexcept {
+        if (disabled_count_ != 0) --disabled_count_;
+    }
+    void ResetDisabledCount() noexcept { disabled_count_ = 0; }
+
+private:
+    std::vector<std::uint64_t> words_;
+    std::size_t disabled_count_ = 0;
+};
+
+// Per-component change and removal version tracker (allocated only when opted in).
+struct ComponentChangeTracker {
+    bool track_changes = false;
+    bool track_removals = false;
+    ChangeVersion max_version = 0;
+    std::vector<ChangeVersion> entity_versions;
+    std::vector<ChangeVersion> archetype_versions;
+
+    struct RemovalRecord {
+        Entity entity;
+        ChangeVersion version;
+    };
+    std::vector<RemovalRecord> removals;
+
+    void RecordChange(EntityId index, std::size_t aid, ChangeVersion version) {
+        if (version > max_version) max_version = version;
+        if (static_cast<std::size_t>(index) >= entity_versions.size()) {
+            entity_versions.resize(static_cast<std::size_t>(index) + 1, 0);
+        }
+        entity_versions[index] = version;
+        if (aid != detail::kNpos) {
+            if (aid >= archetype_versions.size()) {
+                archetype_versions.resize(aid + 1, 0);
+            }
+            if (version > archetype_versions[aid]) {
+                archetype_versions[aid] = version;
+            }
+        }
+    }
+
+    void RecordArchetypeVersion(std::size_t aid, ChangeVersion version) {
+        if (aid == detail::kNpos) return;
+        if (aid >= archetype_versions.size()) {
+            archetype_versions.resize(aid + 1, 0);
+        }
+        if (version > archetype_versions[aid]) {
+            archetype_versions[aid] = version;
+        }
+    }
+
+    ChangeVersion EntityVersion(EntityId index) const noexcept {
+        if (static_cast<std::size_t>(index) >= entity_versions.size()) return 0;
+        return entity_versions[index];
+    }
+
+    ChangeVersion ArchetypeVersion(std::size_t aid) const noexcept {
+        if (aid >= archetype_versions.size()) return 0;
+        return archetype_versions[aid];
+    }
+
+    void RecordRemoval(Entity e, ChangeVersion version) {
+        if (!track_removals) return;
+        removals.push_back(RemovalRecord{e, version});
+    }
+
+    void PruneRemovals(ChangeVersion through_version) {
+        removals.erase(
+            std::remove_if(removals.begin(), removals.end(),
+                           [through_version](const RemovalRecord& r) {
+                               return r.version <= through_version;
+                           }),
+            removals.end());
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Component metadata (registered at runtime)
@@ -345,13 +565,18 @@ public:
     // Appends an empty row (component bytes are zero-initialized).
     // Reserve column bytes first, then let push_back grow the entity vector
     // geometrically. All potentially throwing allocations precede column resize.
+    // Zero-size Tag columns (sizes[k] == 0) allocate no bytes.
     void PushRow(EntityId entity) {
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            columns[k].Reserve(columns[k].Size() + sizes[k]);
+            if (sizes[k] != 0) {
+                columns[k].Reserve(columns[k].Size() + sizes[k]);
+            }
         }
         entities.push_back(entity);
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            columns[k].Resize(columns[k].Size() + sizes[k]);
+            if (sizes[k] != 0) {
+                columns[k].Resize(columns[k].Size() + sizes[k]);
+            }
         }
     }
 
@@ -364,14 +589,17 @@ public:
         Reserve(next_rows);
         entities.insert(entities.end(), new_entities.begin(), new_entities.end());
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            columns[k].Resize(next_rows * sizes[k]);
+            if (sizes[k] != 0) {
+                columns[k].Resize(next_rows * sizes[k]);
+            }
         }
     }
 
     void Reserve(std::size_t capacity) {
         entities.reserve(capacity);
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            if (sizes[k] != 0 && capacity > AlignedBytes::MaxSize() / sizes[k]) {
+            if (sizes[k] == 0) continue;
+            if (capacity > AlignedBytes::MaxSize() / sizes[k]) {
                 throw EkitException("ekit: archetype capacity is too large.");
             }
             columns[k].Reserve(capacity * sizes[k]);
@@ -381,6 +609,7 @@ public:
     // Copies row `from` into row `to` byte-wise. Both rows must exist.
     void CopyRow(std::size_t from, std::size_t to) {
         for (std::size_t k = 0; k < columns.size(); ++k) {
+            if (sizes[k] == 0) continue;
             std::memcpy(columns[k].Data() + to * sizes[k],
                         columns[k].Data() + from * sizes[k], sizes[k]);
         }
@@ -396,7 +625,9 @@ public:
         }
         entities.pop_back();
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            columns[k].Shrink(sizes[k]);
+            if (sizes[k] != 0) {
+                columns[k].Shrink(sizes[k]);
+            }
         }
     }
 
@@ -608,6 +839,79 @@ private:
 };
 
 } // namespace detail
+
+// Sparse-set storage for zero-size tags (entity list + sparse index, zero payload bytes).
+template<typename T>
+class TagStorage final : public IComponentStorage {
+public:
+    using ValueType = T;
+
+    std::size_t Size() const override { return entities_.size(); }
+    const std::vector<EntityId>& Entities() const override { return entities_; }
+    bool Contains(EntityId index) const override {
+        return index < sparse_.size() && sparse_[index] != 0;
+    }
+
+    void Insert(EntityId index) {
+        if (static_cast<std::size_t>(index) >= sparse_.size()) {
+            sparse_.resize(static_cast<std::size_t>(index) + 1, 0);
+        }
+        if (sparse_[index] != 0) {
+            throw EkitException("ekit: tag already present on this entity.");
+        }
+        const std::size_t dense_index = entities_.size();
+        entities_.push_back(index);
+        sparse_[index] = static_cast<std::uint32_t>(dense_index) + 1;
+    }
+
+    bool TryRemove(EntityId index) override {
+        if (!Contains(index)) return false;
+        const std::size_t dense_index = static_cast<std::size_t>(sparse_[index]) - 1;
+        const std::size_t last = entities_.size() - 1;
+        if (dense_index != last) {
+            entities_[dense_index] = entities_[last];
+            sparse_[entities_[dense_index]] = static_cast<std::uint32_t>(dense_index) + 1;
+        }
+        entities_.pop_back();
+        sparse_[index] = 0;
+        return true;
+    }
+
+    void Clear() override {
+        if (entities_.size() * 4 < sparse_.size()) {
+            for (EntityId idx : entities_) sparse_[idx] = 0;
+        } else {
+            std::fill(sparse_.begin(), sparse_.end(), 0);
+        }
+        entities_.clear();
+    }
+
+    void TrimExcess() override {
+        entities_.shrink_to_fit();
+        if (entities_.empty()) {
+            sparse_.clear();
+            sparse_.shrink_to_fit();
+        } else {
+            std::size_t max_index = 0;
+            for (EntityId idx : entities_) {
+                if (static_cast<std::size_t>(idx) > max_index) max_index = static_cast<std::size_t>(idx);
+            }
+            if (max_index + 1 < sparse_.size()) sparse_.resize(max_index + 1);
+            sparse_.shrink_to_fit();
+        }
+    }
+
+    std::size_t Capacity() const override { return entities_.capacity(); }
+    std::size_t MemoryBytes() const override {
+        return entities_.capacity() * sizeof(EntityId) + sparse_.capacity() * sizeof(std::uint32_t);
+    }
+    std::type_index GetTypeIndex() const override { return typeid(T); }
+    const char* GetTypeName() const override { return ComponentNameOf<T>(); }
+
+private:
+    std::vector<EntityId> entities_;
+    std::vector<std::uint32_t> sparse_;
+};
 
 // Sparse-set storage: paged components + entity array + sparse index. Appending
 // preserves component references. Removal invalidates the removed and (unless

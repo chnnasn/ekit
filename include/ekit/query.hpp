@@ -4,27 +4,27 @@
 // Fluent, LINQ/Unity-DOTS style queries:
 //
 //   world.Query<Position, Velocity>()
-//        .WithAny<Player, Enemy>()
-//        .Without<Disabled>()
+//        .WithTag<Enemy>()
+//        .WithoutTag<Dead>()
+//        .Changed<Position>(last_version)
 //        .Where([](Position& p, Velocity& v) { return v.x > 0.f; })
 //        .Take(100)
 //        .ForEach([](Entity e, Position& p, Velocity& v) { ... });
 //
-// Components may be dense (archetype, SoA columns) or sparse (per-type sparse
-// sets). Queries with required sparse components iterate the smallest required
-// sparse pool; other queries iterate matching archetypes. Bindings are cached
-// on the query object and refreshed when storage metadata changes.
-//
 // Combinators:
-//   With<Ts...>()     - require additional components (also passed to the
-//                       callable, appended after the queried ones).
-//   Without<Ts...>()  - require the entities to NOT have these components.
-//   WithAny<Ts...>()  - require the entities to have at least one of Ts...
-//                       (filter only; not passed to the callable).
-//   Optional<Ts...>() - entities may or may not have these; passed as pointers.
-//   Where(predicate)  - runtime filter over the full component set.
-//   Skip(n) / Take(n) - slice matching entities in traversal order.
-//   Compile()         - eagerly prepare bindings and archetype match plan.
+//   With<Ts...>()       - require additional components (passed to callable).
+//   Without<Ts...>()    - exclude entities holding any of Ts...
+//   WithAny<Ts...>()    - require at least one of Ts... (filter only).
+//   WithTag<Ts...>()    - require zero-size tags (filter only, zero payload).
+//   WithoutTag<Ts...>() - exclude zero-size tags.
+//   Optional<Ts...>()   - pass optional components as pointers (nullptr if absent).
+//   Changed<T>(ver)     - require T to have changed after `ver` (two-level skip).
+//   Enabled<Ts...>()    - require enableable components to be present & enabled.
+//   Disabled<Ts...>()   - require enableable components to be present & disabled.
+//   IncludeDisabled()   - include disabled enableable components in the query.
+//   Where(predicate)    - runtime filter over the full component set.
+//   Skip(n) / Take(n)   - slice matching entities in traversal order.
+//   Compile()           - eagerly prepare bindings and archetype match plan.
 //
 // Execution & terminal operations:
 //   ForEach / Each / ForEachParallel / ForEachBatch / ForEachBatchParallel
@@ -59,9 +59,6 @@ struct EmptyPredicate {
     }
 };
 
-// Combines two predicates with logical AND. This lets `Where` chains compose
-// instead of silently keeping only the last filter, and it stores lambdas by
-// value so capturing lambdas do not need to be default-constructible.
 template<typename A, typename B>
 struct AndPredicate {
     A first;
@@ -83,6 +80,30 @@ template<typename... Ts>
 struct AllComponents<TypeList<Ts...>>
     : std::bool_constant<(IsComponent<std::remove_const_t<Ts>>::value && ...)> {};
 
+template<typename List>
+struct AllTags;
+template<typename... Ts>
+struct AllTags<TypeList<Ts...>>
+    : std::bool_constant<(IsTag<std::remove_const_t<Ts>>::value && ...)> {};
+
+template<typename List>
+struct AllEnableable;
+template<typename... Ts>
+struct AllEnableable<TypeList<Ts...>>
+    : std::bool_constant<(IsEnableable<std::remove_const_t<Ts>>::value && ...)> {};
+
+template<typename List>
+struct AnyEnableable;
+template<typename... Ts>
+struct AnyEnableable<TypeList<Ts...>>
+    : std::bool_constant<(IsEnableable<std::remove_const_t<Ts>>::value || ...)> {};
+
+template<typename T, typename List>
+struct TypeListContains : std::false_type {};
+template<typename T, typename... Ts>
+struct TypeListContains<T, TypeList<Ts...>>
+    : std::bool_constant<(std::is_same_v<std::remove_const_t<T>, std::remove_const_t<Ts>> || ...)> {};
+
 template<typename Groups>
 struct AllComponentGroups;
 template<typename... Lists>
@@ -93,9 +114,6 @@ template<typename WorldT, typename List>
 struct ResolveIdsInto;
 template<typename WorldT, typename... Ts>
 struct ResolveIdsInto<WorldT, TypeList<Ts...>> {
-    // Resolves the component ids of a TypeList into a fixed-size stack array
-    // so Prepare() performs no heap allocation when the shared world-level
-    // plan cache is already warm.
     template<std::size_t N>
     static void Into(WorldT* world, std::array<ComponentTypeId, N>& out) {
         if constexpr (sizeof...(Ts) > 0) {
@@ -129,26 +147,60 @@ inline bool ArchetypeContainsAny(const Archetype& a, std::span<const ComponentTy
 // Cache stable storage objects and column indices, never relocatable column data.
 template<typename T>
 struct ComponentBinding {
-    using Storage = ComponentStorage<std::remove_const_t<T>>;
+    using Raw = std::remove_const_t<T>;
+    using Storage = ComponentStorage<Raw>;
     std::conditional_t<std::is_const_v<T>, const Storage, Storage>* sparse = nullptr;
-    // Points into the World's shared query cache; the owning Query keeps the
-    // cache snapshot alive for as long as it uses this binding.
+    const IComponentStorage* any_sparse = nullptr; // also handles SparseTag
     const std::vector<std::int16_t>* columns = nullptr;
+    const EnableBitSet* enable_bits = nullptr;
+    ComponentTypeId id = kInvalidComponentTypeId;
 
     template<typename WorldT>
     void Bind(WorldT* world, const typename WorldT::QueryCache& cache) {
-        const auto id = world->template GetComponentTypeId<T>();
-        sparse = world->IsSparseId(id) ? &world->template GetSparseStorage<T>() : nullptr;
+        id = world->template GetComponentTypeId<T>();
+        if (world->IsSparseTagId(id)) {
+            sparse = nullptr;
+            any_sparse = world->SparseStorages()[id].get();
+        } else if (world->IsSparseId(id)) {
+            sparse = &world->template GetSparseStorage<T>();
+            any_sparse = sparse;
+        } else {
+            sparse = nullptr;
+            any_sparse = nullptr;
+        }
         columns = &cache.ColumnIndices(id, world->Archetypes());
+        if constexpr (IsEnableable<Raw>::value) {
+            enable_bits = world->GetEnableBitSet(id);
+        } else {
+            enable_bits = nullptr;
+        }
     }
 
     bool Has(EntityId index, std::size_t aid) const {
-        if (sparse) return sparse->Contains(index);
+        if (any_sparse) return any_sparse->Contains(index);
         return (*columns)[aid] >= 0;
+    }
+
+    bool IsEnabled(EntityId index) const {
+        if constexpr (IsEnableable<Raw>::value) {
+            return enable_bits != nullptr && enable_bits->Test(index);
+        } else {
+            (void)index;
+            return true;
+        }
+    }
+
+    bool HasDisabledEntries() const {
+        if constexpr (IsEnableable<Raw>::value) {
+            return enable_bits != nullptr && enable_bits->DisabledCount() != 0;
+        } else {
+            return false;
+        }
     }
 
     T* Get(EntityId index, Archetype& a, std::size_t aid, std::size_t row) const {
         if (sparse) return sparse->TryGet(index);
+        if (any_sparse) return nullptr;
         const auto col = (*columns)[aid];
         return col < 0 ? nullptr : &a.Column<T>(static_cast<std::size_t>(col))[row];
     }
@@ -164,6 +216,12 @@ struct BoundComponents<TypeList<Ts...>> {
         std::apply([&](auto&... b) { (b.Bind(world, cache), ...); }, bindings);
     }
 
+    bool ContainsAll(EntityId index, std::size_t aid) const {
+        return std::apply([&](const auto&... b) {
+            return (b.Has(index, aid) && ...);
+        }, bindings);
+    }
+
     bool ContainsAny(EntityId index, std::size_t aid) const {
         return std::apply([&](const auto&... b) {
             return (b.Has(index, aid) || ...);
@@ -172,7 +230,93 @@ struct BoundComponents<TypeList<Ts...>> {
 
     bool ContainsAnySparse(EntityId index) const {
         return std::apply([&](const auto&... b) {
-            return ((b.sparse && b.sparse->Contains(index)) || ...);
+            return ((b.any_sparse && b.any_sparse->Contains(index)) || ...);
+        }, bindings);
+    }
+
+    bool ContainsAllDenseInArchetype(std::size_t aid) const noexcept {
+        return std::apply([&](const auto&... b) {
+            return ((b.any_sparse != nullptr || (*b.columns)[aid] >= 0) && ...);
+        }, bindings);
+    }
+
+    bool ContainsAllSparse(EntityId index) const {
+        return std::apply([&](const auto&... b) {
+            return ((!b.any_sparse || b.any_sparse->Contains(index)) && ...);
+        }, bindings);
+    }
+
+    // Checks whether any enableable component in this list (not explicitly in DisabledList)
+    // currently has at least one disabled instance.
+    template<typename DisabledList>
+    bool AnyDefaultEnableCheckActive() const {
+        return std::apply([&](const auto&... b) {
+            auto active = [&](const auto& binding) -> bool {
+                using Raw = typename std::decay_t<decltype(binding)>::Raw;
+                if constexpr (IsEnableable<Raw>::value && !TypeListContains<Raw, DisabledList>::value) {
+                    return binding.HasDisabledEntries();
+                } else {
+                    return false;
+                }
+            };
+            return (active(b) || ...);
+        }, bindings);
+    }
+
+    // Verifies every enableable component in this list (not in DisabledList) is enabled.
+    template<typename DisabledList>
+    bool AllDefaultEnabled(EntityId index) const {
+        return std::apply([&](const auto&... b) {
+            auto ok = [&](const auto& binding) -> bool {
+                using Raw = typename std::decay_t<decltype(binding)>::Raw;
+                if constexpr (IsEnableable<Raw>::value && !TypeListContains<Raw, DisabledList>::value) {
+                    return binding.IsEnabled(index);
+                } else {
+                    return true;
+                }
+            };
+            return (ok(b) && ...);
+        }, bindings);
+    }
+
+    // Masks out disabled optional components when IncludeDisabled == false.
+    template<bool IncludeDisabled>
+    void MaskOptionalDisabled(EntityId index, std::tuple<Ts*...>& opt_ptrs) const {
+        if constexpr (!IncludeDisabled && AnyEnableable<TypeList<Ts...>>::value) {
+            MaskOptionalImpl(index, opt_ptrs, std::index_sequence_for<Ts...>{});
+        } else {
+            (void)index;
+            (void)opt_ptrs;
+        }
+    }
+
+    template<std::size_t... I>
+    void MaskOptionalImpl(EntityId index, std::tuple<Ts*...>& opt_ptrs,
+                          std::index_sequence<I...>) const {
+        auto check = [&](auto idx_tag) {
+            constexpr std::size_t Idx = decltype(idx_tag)::value;
+            using Raw = std::remove_const_t<std::tuple_element_t<Idx, std::tuple<Ts...>>>;
+            if constexpr (IsEnableable<Raw>::value) {
+                auto*& ptr = std::get<Idx>(opt_ptrs);
+                if (ptr != nullptr && !std::get<Idx>(bindings).IsEnabled(index)) {
+                    ptr = nullptr;
+                }
+            }
+        };
+        (check(std::integral_constant<std::size_t, I>{}), ...);
+    }
+
+    // Explicit Enabled<Ts...> check: every T must be present AND enabled.
+    bool MatchesExplicitEnabled(EntityId index, std::size_t aid) const {
+        return std::apply([&](const auto&... b) {
+            return ((b.Has(index, aid) && b.IsEnabled(index)) && ...);
+        }, bindings);
+    }
+
+    // Explicit Disabled<Ts...> check: every T must be present AND disabled.
+    bool MatchesExplicitDisabled(EntityId index, std::size_t aid) const {
+        return std::apply([&](const auto&... b) {
+            return ((b.Has(index, aid) && !b.IsEnabled(index)) && ...);
         }, bindings);
     }
 
@@ -181,7 +325,7 @@ struct BoundComponents<TypeList<Ts...>> {
             return std::tuple<Ts*...>{b.Get(index, a, aid, row)...};
         }, bindings);
     }
-    // Resolve column bases per execution/archetype, never across structural changes.
+
     auto DenseColumns(Archetype& a, std::size_t aid) const {
         return std::apply([&](const auto&... b) {
             return std::tuple<Ts*...>{
@@ -216,7 +360,7 @@ struct BoundComponents<TypeList<Ts...>> {
         bool dispatched = false;
         std::apply([&](const auto&... b) {
             auto dispatch = [&](const auto& binding) {
-                if (!dispatched && binding.sparse == driver) {
+                if (!dispatched && binding.sparse && binding.sparse == driver) {
                     dispatched = true;
                     fn(*binding.sparse);
                 }
@@ -229,8 +373,8 @@ struct BoundComponents<TypeList<Ts...>> {
         const IComponentStorage* result = nullptr;
         std::apply([&](const auto&... b) {
             auto consider = [&](const auto& binding) {
-                if (binding.sparse && (!result || binding.sparse->Size() < result->Size()))
-                    result = binding.sparse;
+                if (binding.any_sparse && (!result || binding.any_sparse->Size() < result->Size()))
+                    result = binding.any_sparse;
             };
             (consider(b), ...);
         }, bindings);
@@ -269,7 +413,7 @@ struct BoundAnyGroup {
     }
 
     bool Matches(EntityId index, std::size_t aid) const {
-        if (!has_sparse) return true; // already filtered at archetype level
+        if (!has_sparse) return true;
         return group.ContainsAny(index, aid);
     }
 
@@ -319,6 +463,74 @@ struct BoundAnyGroups<TypeList<Groups...>> {
             return false;
         };
         return (check_group(std::type_identity<Groups>{}) || ...);
+    }
+};
+
+// Bound change-tracking filters for Changed<T>(since).
+template<typename ChangedList>
+struct BoundChangedFilters;
+
+template<typename... Ts>
+struct BoundChangedFilters<TypeList<Ts...>> {
+    static constexpr std::size_t kCount = sizeof...(Ts);
+
+    std::array<const ComponentChangeTracker*, kCount> trackers{};
+    std::array<bool, kCount> is_sparse{};
+    BoundComponents<TypeList<Ts...>> membership;
+
+    template<typename WorldT>
+    void Bind(WorldT* world, const typename WorldT::QueryCache& cache) {
+        if constexpr (kCount > 0) {
+            membership.Bind(world, cache);
+            std::size_t i = 0;
+            auto bind_one = [&]<typename T>(std::type_identity<T>) {
+                const ComponentTypeId id = world->template GetComponentTypeId<T>();
+                trackers[i] = &world->RequireChangeTracker(id, ComponentNameOf<T>());
+                is_sparse[i] = world->IsSparseId(id);
+                ++i;
+            };
+            (bind_one(std::type_identity<std::remove_const_t<Ts>>{}), ...);
+        } else {
+            (void)world;
+            (void)cache;
+        }
+    }
+
+    bool AnyWorldChange(const std::array<ChangeVersion, kCount>& versions) const noexcept {
+        for (std::size_t i = 0; i < kCount; ++i) {
+            if (trackers[i]->max_version <= versions[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool ArchetypeMayMatch(std::size_t aid,
+                           const std::array<ChangeVersion, kCount>& versions) const noexcept {
+        for (std::size_t i = 0; i < kCount; ++i) {
+            if (!is_sparse[i] && trackers[i]->ArchetypeVersion(aid) <= versions[i]) {
+                return false;
+            }
+        }
+        return membership.ContainsAllDenseInArchetype(aid);
+    }
+
+    bool MatchesEntity(EntityId index, std::size_t aid,
+                       const std::array<ChangeVersion, kCount>& versions) const {
+        if constexpr (kCount == 0) {
+            (void)index;
+            (void)aid;
+            (void)versions;
+            return true;
+        } else {
+            (void)aid;
+            for (std::size_t i = 0; i < kCount; ++i) {
+                if (trackers[i]->EntityVersion(index) <= versions[i]) {
+                    return false;
+                }
+            }
+            return membership.ContainsAllSparse(index);
+        }
     }
 };
 
@@ -380,7 +592,6 @@ struct InvokeBoundResult<F, TypeList<Reqs...>, TypeList<Opts...>> {
     using type = typename decltype(Deduce())::type;
 };
 
-// Invokes a dense-only batch callable with raw SoA component pointers.
 template<typename F, typename Id, typename... Reqs, typename... Opts>
 void InvokeBatch(F& f, Id* entities, std::size_t base, std::size_t count,
                  const std::tuple<Reqs*...>& required, const std::tuple<Opts*...>& optional) {
@@ -400,21 +611,43 @@ void InvokeBatch(F& f, Id* entities, std::size_t base, std::size_t count,
     }
 }
 
+template<std::size_t N>
+std::array<ChangeVersion, N + 1> AppendVersion(const std::array<ChangeVersion, N>& arr, ChangeVersion v) {
+    std::array<ChangeVersion, N + 1> out{};
+    for (std::size_t i = 0; i < N; ++i) out[i] = arr[i];
+    out[N] = v;
+    return out;
+}
+
 } // namespace detail
 
 
 template<typename WorldT, typename PredicateT, typename RequiredList,
          typename OptionalList, typename ExcludedList,
-         typename AnyGroupsList = TypeList<>>
+         typename AnyGroupsList = TypeList<>,
+         typename RequiredTagsList = TypeList<>,
+         typename ChangedList = TypeList<>,
+         typename EnabledList = TypeList<>,
+         typename DisabledList = TypeList<>,
+         bool IncludeDisabledFlag = false>
 class Query {
     static_assert(detail::IsTypeList<RequiredList>::value, "ekit: internal error: RequiredList must be a TypeList.");
     static_assert(detail::IsTypeList<OptionalList>::value, "ekit: internal error: OptionalList must be a TypeList.");
     static_assert(detail::IsTypeList<ExcludedList>::value, "ekit: internal error: ExcludedList must be a TypeList.");
     static_assert(detail::IsTypeList<AnyGroupsList>::value, "ekit: internal error: AnyGroupsList must be a TypeList.");
+    static_assert(detail::IsTypeList<RequiredTagsList>::value, "ekit: internal error: RequiredTagsList must be a TypeList.");
+    static_assert(detail::IsTypeList<ChangedList>::value, "ekit: internal error: ChangedList must be a TypeList.");
+    static_assert(detail::IsTypeList<EnabledList>::value, "ekit: internal error: EnabledList must be a TypeList.");
+    static_assert(detail::IsTypeList<DisabledList>::value, "ekit: internal error: DisabledList must be a TypeList.");
     static_assert(detail::AllComponents<RequiredList>::value && detail::AllComponents<OptionalList>::value &&
-                      detail::AllComponents<ExcludedList>::value && detail::AllComponentGroups<AnyGroupsList>::value,
+                      detail::AllComponents<ExcludedList>::value && detail::AllComponentGroups<AnyGroupsList>::value &&
+                      detail::AllComponents<ChangedList>::value,
                   "ekit: every type used in a Query must be declared as a component. "
                   "Add 'EKIT_COMPONENT(T)' after declaring T (or specialize ekit::IsComponent<T>).");
+    static_assert(detail::AllTags<RequiredTagsList>::value,
+                  "ekit: WithTag requires types declared with EKIT_TAG(T) (or IsTag<T>).");
+    static_assert(detail::AllEnableable<EnabledList>::value && detail::AllEnableable<DisabledList>::value,
+                  "ekit: Enabled/Disabled filters require enableable components (EKIT_ENABLEABLE()).");
     static_assert(!detail::IsEmptyList<RequiredList>::value,
                   "ekit: Query requires at least one component type. "
                   "Use world.Query<Position, Velocity>() or add With<T>() to a non-empty query.");
@@ -424,8 +657,19 @@ class Query {
 
     static constexpr bool kNoPredicate = std::is_same_v<PredicateT, detail::EmptyPredicate>;
     static constexpr bool kHasAnyGroups = !detail::IsEmptyList<AnyGroupsList>::value;
+    static constexpr bool kHasRequiredTags = !detail::IsEmptyList<RequiredTagsList>::value;
+    static constexpr bool kHasChanged = !detail::IsEmptyList<ChangedList>::value;
+    static constexpr bool kHasExplicitEnabled = !detail::IsEmptyList<EnabledList>::value;
+    static constexpr bool kHasExplicitDisabled = !detail::IsEmptyList<DisabledList>::value;
+    static constexpr bool kHasDefaultEnableCheck =
+        !IncludeDisabledFlag && detail::AnyEnableable<RequiredList>::value;
+    static constexpr bool kHasOptionalEnableMask =
+        !IncludeDisabledFlag && detail::AnyEnableable<OptionalList>::value;
+    static constexpr bool kHasAnyStateFilter =
+        kHasChanged || kHasExplicitEnabled || kHasExplicitDisabled || kHasDefaultEnableCheck;
     static constexpr std::size_t kReqCount = detail::TypeListSize<RequiredList>::value;
     static constexpr std::size_t kExcCount = detail::TypeListSize<ExcludedList>::value;
+    static constexpr std::size_t kChangedCount = detail::TypeListSize<ChangedList>::value;
 
 public:
     explicit Query(WorldT& world)
@@ -434,49 +678,107 @@ public:
     template<typename F>
     auto Where(F&& pred) const & requires std::is_copy_constructible_v<PredicateT> {
         using Next = detail::AndPredicate<PredicateT, std::decay_t<F>>;
-        return Query<WorldT, Next, RequiredList, OptionalList, ExcludedList, AnyGroupsList>(
-            *world_, Next{predicate_, std::forward<F>(pred)}, skip_, take_);
+        return Query<WorldT, Next, RequiredList, OptionalList, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, ChangedList, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, Next{predicate_, std::forward<F>(pred)}, skip_, take_, changed_versions_);
     }
 
     template<typename F>
     auto Where(F&& pred) && {
         using Next = detail::AndPredicate<PredicateT, std::decay_t<F>>;
-        return Query<WorldT, Next, RequiredList, OptionalList, ExcludedList, AnyGroupsList>(
-            *world_, Next{std::move(predicate_), std::forward<F>(pred)}, skip_, take_);
+        return Query<WorldT, Next, RequiredList, OptionalList, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, ChangedList, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, Next{std::move(predicate_), std::forward<F>(pred)}, skip_, take_, changed_versions_);
     }
 
     template<typename... Ts>
-    auto With() const -> Query<WorldT, PredicateT, detail::TypeListCat_t<RequiredList, TypeList<Access<Ts>...>>,
-                               OptionalList, ExcludedList, AnyGroupsList> {
+    auto With() const {
         using NewRequired = detail::TypeListCat_t<RequiredList, TypeList<Access<Ts>...>>;
-        return Query<WorldT, PredicateT, NewRequired, OptionalList, ExcludedList, AnyGroupsList>(
-            *world_, predicate_, skip_, take_);
+        return Query<WorldT, PredicateT, NewRequired, OptionalList, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, ChangedList, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, changed_versions_);
     }
 
     template<typename... Ts>
-    auto Without() const -> Query<WorldT, PredicateT, RequiredList, OptionalList,
-                                  detail::TypeListCat_t<ExcludedList, TypeList<Access<Ts>...>>, AnyGroupsList> {
+    auto Without() const {
         using NewExcluded = detail::TypeListCat_t<ExcludedList, TypeList<Access<Ts>...>>;
-        return Query<WorldT, PredicateT, RequiredList, OptionalList, NewExcluded, AnyGroupsList>(
-            *world_, predicate_, skip_, take_);
+        return Query<WorldT, PredicateT, RequiredList, OptionalList, NewExcluded, AnyGroupsList,
+                     RequiredTagsList, ChangedList, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, changed_versions_);
     }
 
     template<typename... Ts>
-    auto WithAny() const -> Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList,
-                                  detail::TypeListCat_t<AnyGroupsList, TypeList<TypeList<Access<Ts>...>>>> {
+    auto WithAny() const {
         static_assert(sizeof...(Ts) > 0, "ekit: WithAny requires at least one component type.");
         using NewAny = detail::TypeListCat_t<AnyGroupsList, TypeList<TypeList<Access<Ts>...>>>;
-        return Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList, NewAny>(
-            *world_, predicate_, skip_, take_);
+        return Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList, NewAny,
+                     RequiredTagsList, ChangedList, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, changed_versions_);
     }
 
     template<typename... Ts>
-    auto Optional() const -> Query<WorldT, PredicateT, RequiredList,
-                                   detail::TypeListCat_t<OptionalList, TypeList<Access<Ts>...>>, ExcludedList,
-                                   AnyGroupsList> {
+    auto WithTag() const {
+        static_assert(sizeof...(Ts) > 0, "ekit: WithTag requires at least one tag type.");
+        static_assert((IsTag<std::remove_const_t<Ts>>::value && ...),
+                      "ekit: WithTag requires types declared with EKIT_TAG(T).");
+        using NewTags = detail::TypeListCat_t<RequiredTagsList, TypeList<Access<Ts>...>>;
+        return Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList, AnyGroupsList,
+                     NewTags, ChangedList, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, changed_versions_);
+    }
+
+    template<typename... Ts>
+    auto WithoutTag() const {
+        static_assert(sizeof...(Ts) > 0, "ekit: WithoutTag requires at least one tag type.");
+        static_assert((IsTag<std::remove_const_t<Ts>>::value && ...),
+                      "ekit: WithoutTag requires types declared with EKIT_TAG(T).");
+        return Without<Ts...>();
+    }
+
+    template<typename... Ts>
+    auto Optional() const {
         using NewOptional = detail::TypeListCat_t<OptionalList, TypeList<Access<Ts>...>>;
-        return Query<WorldT, PredicateT, RequiredList, NewOptional, ExcludedList, AnyGroupsList>(
-            *world_, predicate_, skip_, take_);
+        return Query<WorldT, PredicateT, RequiredList, NewOptional, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, ChangedList, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, changed_versions_);
+    }
+
+    template<typename T>
+    auto Changed(ChangeVersion since) const {
+        static_assert(IsComponent<std::remove_const_t<T>>::value,
+                      "ekit: Changed<T> requires a declared component type.");
+        using NewChanged = detail::TypeListCat_t<ChangedList, TypeList<std::remove_const_t<T>>>;
+        return Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, NewChanged, EnabledList, DisabledList, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, detail::AppendVersion(changed_versions_, since));
+    }
+
+    template<typename... Ts>
+    auto Enabled() const {
+        static_assert(sizeof...(Ts) > 0, "ekit: Enabled requires at least one enableable component type.");
+        static_assert((IsEnableable<std::remove_const_t<Ts>>::value && ...),
+                      "ekit: Enabled<T> requires components marked with EKIT_ENABLEABLE().");
+        using NewEnabled = detail::TypeListCat_t<EnabledList, TypeList<Access<Ts>...>>;
+        return Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, ChangedList, NewEnabled, DisabledList, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, changed_versions_);
+    }
+
+    template<typename... Ts>
+    auto Disabled() const {
+        static_assert(sizeof...(Ts) > 0, "ekit: Disabled requires at least one enableable component type.");
+        static_assert((IsEnableable<std::remove_const_t<Ts>>::value && ...),
+                      "ekit: Disabled<T> requires components marked with EKIT_ENABLEABLE().");
+        using NewDisabled = detail::TypeListCat_t<DisabledList, TypeList<Access<Ts>...>>;
+        return Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, ChangedList, EnabledList, NewDisabled, IncludeDisabledFlag>(
+            *world_, predicate_, skip_, take_, changed_versions_);
+    }
+
+    auto IncludeDisabled() const {
+        return Query<WorldT, PredicateT, RequiredList, OptionalList, ExcludedList, AnyGroupsList,
+                     RequiredTagsList, ChangedList, EnabledList, DisabledList, true>(
+            *world_, predicate_, skip_, take_, changed_versions_);
     }
 
     Query Skip(std::size_t count) const & requires std::is_copy_constructible_v<PredicateT> {
@@ -486,7 +788,7 @@ public:
                 : skip_ + count;
         const std::size_t new_take =
             (take_ == detail::kNpos) ? detail::kNpos : (take_ > count ? take_ - count : 0);
-        return Query(*world_, predicate_, new_skip, new_take);
+        return Query(*world_, predicate_, new_skip, new_take, changed_versions_);
     }
 
     Query Skip(std::size_t count) && {
@@ -496,20 +798,19 @@ public:
                 : skip_ + count;
         const std::size_t new_take =
             (take_ == detail::kNpos) ? detail::kNpos : (take_ > count ? take_ - count : 0);
-        return Query(*world_, std::move(predicate_), new_skip, new_take);
+        return Query(*world_, std::move(predicate_), new_skip, new_take, changed_versions_);
     }
 
     Query Take(std::size_t count) const & requires std::is_copy_constructible_v<PredicateT> {
         const std::size_t new_take = (take_ == detail::kNpos) ? count : (std::min)(take_, count);
-        return Query(*world_, predicate_, skip_, new_take);
+        return Query(*world_, predicate_, skip_, new_take, changed_versions_);
     }
 
     Query Take(std::size_t count) && {
         const std::size_t new_take = (take_ == detail::kNpos) ? count : (std::min)(take_, count);
-        return Query(*world_, std::move(predicate_), skip_, new_take);
+        return Query(*world_, std::move(predicate_), skip_, new_take, changed_versions_);
     }
 
-    // Eagerly resolves bindings and caches the archetype match plan.
     Query Compile() const & requires std::is_copy_constructible_v<PredicateT> {
         Prepare();
         return *this;
@@ -529,11 +830,9 @@ public:
         return has_sparse_;
     }
 
-    // Candidates before dense/sparse filters and Where. Read current pool sizes
-    // even when bindings are cached.
     std::size_t CandidateCount() const {
         Prepare();
-        if (const auto* driver = required_.Smallest()) return driver->Size();
+        if (const auto* driver = SmallestDriver()) return driver->Size();
         std::size_t count = 0;
         for (std::size_t aid : plan_->matched_aids) {
             count += world_->Archetypes()[aid]->RowCount();
@@ -577,21 +876,25 @@ public:
         });
     }
 
-    // Dense-only SoA batch iteration. Throws when a queried component is sparse.
-    // Where(...) predicates are NOT evaluated by batch iteration (a per-entity
-    // filter would defeat the whole SoA batch point), so chaining Where with
-    // ForEachBatch is a compile error instead of a silently dropped filter.
     template<typename F>
     void ForEachBatch(F&& func, std::size_t batch_size = (std::numeric_limits<std::size_t>::max)()) const {
         static_assert(kNoPredicate,
                       "ekit: ForEachBatch does not evaluate Where(...) predicates and would "
                       "silently drop them. Filter inside the batch callback, or use ForEach / "
                       "ForEachParallel for per-entity filtering.");
+        static_assert(!kHasChanged && !kHasExplicitEnabled && !kHasExplicitDisabled,
+                      "ekit: ForEachBatch does not evaluate per-entity Changed/Enabled/Disabled filters. "
+                      "Use ForEach or ForEachParallel instead.");
         RequireNoSlice("ForEachBatch");
         detail::CheckBatchSize(batch_size);
         typename WorldT::VisitGuard guard(*world_);
         RequireAllDense();
         Prepare();
+        if (HasActiveDefaultEnableFilter()) {
+            throw EkitException(
+                "ekit: ForEachBatch cannot skip individual disabled components. "
+                "Use IncludeDisabled() with manual checks or ForEach / ForEachParallel.");
+        }
 
         for (std::size_t aid : plan_->matched_aids) {
             Archetype& a = *world_->Archetypes()[aid];
@@ -614,11 +917,19 @@ public:
                       "ekit: ForEachBatchParallel does not evaluate Where(...) predicates and "
                       "would silently drop them. Filter inside the batch callback, or use "
                       "ForEachParallel for per-entity filtering.");
+        static_assert(!kHasChanged && !kHasExplicitEnabled && !kHasExplicitDisabled,
+                      "ekit: ForEachBatchParallel does not evaluate per-entity Changed/Enabled/Disabled filters. "
+                      "Use ForEach or ForEachParallel instead.");
         RequireNoSlice("ForEachBatchParallel");
         detail::CheckBatchSize(batch_size);
         typename WorldT::VisitGuard guard(*world_);
         RequireAllDense();
         Prepare();
+        if (HasActiveDefaultEnableFilter()) {
+            throw EkitException(
+                "ekit: ForEachBatchParallel cannot skip individual disabled components. "
+                "Use IncludeDisabled() with manual checks or ForEach / ForEachParallel.");
+        }
 
         for (std::size_t aid : plan_->matched_aids) {
             Archetype& a = *world_->Archetypes()[aid];
@@ -645,7 +956,10 @@ public:
     std::size_t Count() const {
         Prepare();
         if (take_ == 0) return 0;
-        if constexpr (kNoPredicate) {
+        if constexpr (kHasChanged) {
+            if (!changed_.AnyWorldChange(changed_versions_)) return 0;
+        }
+        if (CanUseUnfilteredFastPath()) {
             if (!has_sparse_) {
                 std::size_t total = 0;
                 for (std::size_t aid : plan_->matched_aids) {
@@ -653,7 +967,7 @@ public:
                 }
                 return ApplySliceCount(total);
             }
-            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups) {
+            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups && !kHasRequiredTags) {
                 if (const auto* driver = required_.Smallest()) {
                     return ApplySliceCount(driver->Size());
                 }
@@ -670,7 +984,10 @@ public:
     bool Any() const {
         Prepare();
         if (take_ == 0) return false;
-        if constexpr (kNoPredicate) {
+        if constexpr (kHasChanged) {
+            if (!changed_.AnyWorldChange(changed_versions_)) return false;
+        }
+        if (CanUseUnfilteredFastPath()) {
             if (!has_sparse_) {
                 if (skip_ == 0) {
                     for (std::size_t aid : plan_->matched_aids) {
@@ -680,7 +997,7 @@ public:
                 }
                 return Count() != 0;
             }
-            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups) {
+            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups && !kHasRequiredTags) {
                 if (const auto* driver = required_.Smallest()) {
                     return driver->Size() > skip_;
                 }
@@ -701,7 +1018,10 @@ public:
     Entity FirstOrNull() const {
         Prepare();
         if (take_ == 0) return Entity::Null;
-        if constexpr (kNoPredicate) {
+        if constexpr (kHasChanged) {
+            if (!changed_.AnyWorldChange(changed_versions_)) return Entity::Null;
+        }
+        if (CanUseUnfilteredFastPath()) {
             if (!has_sparse_) {
                 std::size_t remaining_skip = skip_;
                 for (std::size_t aid : plan_->matched_aids) {
@@ -714,7 +1034,7 @@ public:
                 }
                 return Entity::Null;
             }
-            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups) {
+            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups && !kHasRequiredTags) {
                 if (const auto* driver = required_.Smallest()) {
                     const auto& entities = driver->Entities();
                     if (skip_ < entities.size()) {
@@ -732,13 +1052,15 @@ public:
         return result;
     }
 
-    // Collects matching entity handles into a caller-owned vector (preserving capacity).
     void CopyEntitiesTo(std::vector<Entity>& out) const {
         out.clear();
         Prepare();
         if (take_ == 0) return;
+        if constexpr (kHasChanged) {
+            if (!changed_.AnyWorldChange(changed_versions_)) return;
+        }
 
-        if constexpr (kNoPredicate) {
+        if (CanUseUnfilteredFastPath()) {
             if (!has_sparse_) {
                 const std::size_t expected = Count();
                 if (expected == 0) return;
@@ -763,7 +1085,7 @@ public:
                 }
                 return;
             }
-            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups) {
+            if constexpr (kReqCount == 1 && kExcCount == 0 && !kHasAnyGroups && !kHasRequiredTags) {
                 if (const auto* driver = required_.Smallest()) {
                     const auto& entities = driver->Entities();
                     if (skip_ >= entities.size()) return;
@@ -787,8 +1109,6 @@ public:
         });
     }
 
-    // Collect handles, never references. Structural edits are safe after the
-    // traversal returns. Check IsAlive if an earlier edit can destroy a match.
     std::vector<Entity> ToEntities() const {
         std::vector<Entity> result;
         CopyEntitiesTo(result);
@@ -850,6 +1170,42 @@ private:
         return skip_ != 0 || take_ != detail::kNpos;
     }
 
+    bool HasActiveDefaultEnableFilter() const noexcept {
+        if constexpr (kHasDefaultEnableCheck) {
+            return required_.template AnyDefaultEnableCheckActive<DisabledList>();
+        } else {
+            return false;
+        }
+    }
+
+    bool CanUseUnfilteredFastPath() const noexcept {
+        if constexpr (!kNoPredicate || kHasChanged || kHasExplicitEnabled || kHasExplicitDisabled) {
+            return false;
+        } else {
+            return !HasActiveDefaultEnableFilter();
+        }
+    }
+
+    bool MatchesStateFilters(EntityId index, std::size_t aid, bool check_default_enable) const {
+        if constexpr (kHasDefaultEnableCheck) {
+            if (check_default_enable && !required_.template AllDefaultEnabled<DisabledList>(index)) return false;
+        } else {
+            (void)check_default_enable;
+        }
+        if constexpr (kHasExplicitEnabled) {
+            if (!enabled_filter_.MatchesExplicitEnabled(index, aid)) return false;
+        }
+        if constexpr (kHasExplicitDisabled) {
+            if (!disabled_filter_.MatchesExplicitDisabled(index, aid)) return false;
+        }
+        if constexpr (kHasChanged) {
+            if (!changed_.MatchesEntity(index, aid, changed_versions_)) return false;
+        }
+        (void)index;
+        (void)aid;
+        return true;
+    }
+
     std::size_t ApplySliceCount(std::size_t total) const noexcept {
         if (skip_ >= total) return 0;
         const std::size_t avail = total - skip_;
@@ -863,11 +1219,15 @@ private:
         }
     }
 
-    // Binds this query against the World's shared plan cache. When the cache
-    // is already warm for the current storage version (the common case for
-    // temporaries like `world.Query<A, B>().ForEach(...)`), this performs no
-    // heap allocation and no archetype scan: ids are resolved into stack
-    // arrays, and bindings / plans point straight into the shared cache.
+    const IComponentStorage* SmallestDriver() const {
+        const IComponentStorage* d = required_.Smallest();
+        if constexpr (kHasRequiredTags) {
+            const IComponentStorage* td = required_tags_.Smallest();
+            if (td && (!d || td->Size() < d->Size())) d = td;
+        }
+        return d;
+    }
+
     void Prepare() const {
         if (cache_ && cache_->version == world_->StorageVersion()) {
             return;
@@ -877,19 +1237,36 @@ private:
         constexpr std::size_t kReq = detail::TypeListSize<RequiredList>::value;
         constexpr std::size_t kOpt = detail::TypeListSize<OptionalList>::value;
         constexpr std::size_t kExc = detail::TypeListSize<ExcludedList>::value;
+        constexpr std::size_t kTags = detail::TypeListSize<RequiredTagsList>::value;
+
         std::array<ComponentTypeId, kReq> req{};
         std::array<ComponentTypeId, kOpt> opt{};
         std::array<ComponentTypeId, kExc> exc{};
+        std::array<ComponentTypeId, kTags> tags{};
         detail::ResolveIdsInto<WorldT, RequiredList>::Into(world_, req);
         detail::ResolveIdsInto<WorldT, OptionalList>::Into(world_, opt);
         detail::ResolveIdsInto<WorldT, ExcludedList>::Into(world_, exc);
+        detail::ResolveIdsInto<WorldT, RequiredTagsList>::Into(world_, tags);
 
-        std::array<ComponentTypeId, kReq> dense_req{};
+        std::array<ComponentTypeId, kReq + kTags> dense_req{};
         std::array<ComponentTypeId, kExc> dense_exc{};
         std::size_t req_dense = 0, exc_dense = 0;
         bool has_sparse = false;
         bool all_sparse = true;
         for (ComponentTypeId id : req) {
+            if (world_->IsTagId(id)) {
+                throw EkitException(
+                    "ekit: zero-size tag cannot be queried as a data component. "
+                    "Use Query<...>().WithTag<T>() instead.");
+            }
+            if (world_->IsSparseId(id)) {
+                has_sparse = true;
+            } else {
+                dense_req[req_dense++] = id;
+                all_sparse = false;
+            }
+        }
+        for (ComponentTypeId id : tags) {
             if (world_->IsSparseId(id)) {
                 has_sparse = true;
             } else {
@@ -906,6 +1283,11 @@ private:
             }
         }
         for (ComponentTypeId id : opt) {
+            if (world_->IsTagId(id)) {
+                throw EkitException(
+                    "ekit: zero-size tag cannot be used in Optional<T>(). "
+                    "Use world.HasTag<T>(e) or WithTag<T>() instead.");
+            }
             if (world_->IsSparseId(id)) {
                 has_sparse = true;
             } else {
@@ -916,6 +1298,21 @@ private:
         required_.Bind(world_, *cache);
         optional_.Bind(world_, *cache);
         excluded_.Bind(world_, *cache);
+        if constexpr (kHasRequiredTags) {
+            required_tags_.Bind(world_, *cache);
+        }
+        if constexpr (kHasChanged) {
+            changed_.Bind(world_, *cache);
+            for (bool sp : changed_.is_sparse) {
+                if (!sp) all_sparse_ = false;
+            }
+        }
+        if constexpr (kHasExplicitEnabled) {
+            enabled_filter_.Bind(world_, *cache);
+        }
+        if constexpr (kHasExplicitDisabled) {
+            disabled_filter_.Bind(world_, *cache);
+        }
 
         std::vector<std::vector<ComponentTypeId>> dense_any_groups;
         bool any_has_sparse = false;
@@ -934,9 +1331,7 @@ private:
         all_sparse_ = all_sparse;
         any_has_sparse_ = any_has_sparse;
 
-        // Canonicalize dense filter signatures so Query<A, B> and Query<B, A>
-        // share the same cached plan in World::QueryCache.
-        if constexpr (kReq > 1) {
+        if constexpr (kReq + kTags > 1) {
             if (req_dense > 1) {
                 std::sort(dense_req.begin(), dense_req.begin() + req_dense);
                 req_dense = static_cast<std::size_t>(
@@ -959,7 +1354,10 @@ private:
     }
 
     template<typename Required, typename Optional, typename Func>
-    void EmitFast(EntityId index, const Required& req, const Optional& opt, Func& func) const {
+    void EmitFast(EntityId index, const Required& req, Optional opt, Func& func) const {
+        if constexpr (kHasOptionalEnableMask) {
+            optional_.template MaskOptionalDisabled<IncludeDisabledFlag>(index, opt);
+        }
         constexpr bool pred_needs_entity =
             !kNoPredicate && detail::CallableNeedsEntity<PredicateT, Required, Optional>::value;
         constexpr bool fn_needs_entity =
@@ -978,18 +1376,37 @@ private:
     void ExecuteSerialFast(Func& func) const {
         typename WorldT::VisitGuard guard(*world_);
         Prepare();
+        if constexpr (kHasChanged) {
+            if (!changed_.AnyWorldChange(changed_versions_)) return;
+        }
 
         if (!has_sparse_) {
+            const bool check_default_enable = HasActiveDefaultEnableFilter();
+            const bool need_state_check = kHasChanged || kHasExplicitEnabled ||
+                                          kHasExplicitDisabled || check_default_enable;
             for (std::size_t aid : plan_->matched_aids) {
+                if constexpr (kHasChanged) {
+                    if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) continue;
+                }
                 auto& a = *world_->Archetypes()[aid];
                 const std::size_t rows = a.RowCount();
                 if (rows == 0) continue;
                 const auto req_bases = required_.DenseColumns(a, aid);
                 const auto opt_bases = optional_.DenseColumns(a, aid);
-                for (std::size_t row = 0; row < rows; ++row) {
-                    auto req = required_.template DenseAt<false>(req_bases, row);
-                    auto opt = optional_.template DenseAt<true>(opt_bases, row);
-                    EmitFast(a.entities[row], req, opt, func);
+                if (!need_state_check) {
+                    for (std::size_t row = 0; row < rows; ++row) {
+                        auto req = required_.template DenseAt<false>(req_bases, row);
+                        auto opt = optional_.template DenseAt<true>(opt_bases, row);
+                        EmitFast(a.entities[row], req, opt, func);
+                    }
+                } else {
+                    for (std::size_t row = 0; row < rows; ++row) {
+                        const EntityId idx = a.entities[row];
+                        if (!MatchesStateFilters(idx, aid, check_default_enable)) continue;
+                        auto req = required_.template DenseAt<false>(req_bases, row);
+                        auto opt = optional_.template DenseAt<true>(opt_bases, row);
+                        EmitFast(idx, req, opt, func);
+                    }
                 }
             }
             return;
@@ -1004,10 +1421,15 @@ private:
                     const auto index = entities[row];
                     auto req = required_.template SparseAt<T>(index, row);
                     if (!std::apply([](auto*... p) { return ((p != nullptr) && ...); }, req)) continue;
-                    auto exc = excluded_.template SparseAt<T>(index, row);
-                    if (std::apply([](auto*... p) { return ((p != nullptr) || ...); }, exc)) continue;
+                    if constexpr (kHasRequiredTags) {
+                        if (!required_tags_.ContainsAllSparse(index)) continue;
+                    }
+                    if (excluded_.ContainsAnySparse(index)) continue;
                     if constexpr (kHasAnyGroups) {
                         if (!any_groups_.MatchesAllSparse(index)) continue;
+                    }
+                    if constexpr (kHasAnyStateFilter) {
+                        if (!MatchesStateFilters(index, world_->EntityArchetype(index), HasActiveDefaultEnableFilter())) continue;
                     }
                     auto opt = optional_.template SparseAt<T>(index, row);
                     EmitFast(index, req, opt, func);
@@ -1018,19 +1440,27 @@ private:
 
         auto row_visit = [&](EntityId index, std::size_t aid, std::size_t row) {
             if (!plan_->matches[aid]) return;
+            if constexpr (kHasChanged) {
+                if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) return;
+            }
+            if constexpr (kHasRequiredTags) {
+                if (!required_tags_.ContainsAll(index, aid)) return;
+            }
             auto& a = *world_->Archetypes()[aid];
             auto req = required_.Get(index, a, aid, row);
             if (!std::apply([](auto*... p) { return ((p != nullptr) && ...); }, req)) return;
-            auto exc = excluded_.Get(index, a, aid, row);
-            if (std::apply([](auto*... p) { return ((p != nullptr) || ...); }, exc)) return;
+            if (excluded_.ContainsAny(index, aid)) return;
             if constexpr (kHasAnyGroups) {
                 if (any_has_sparse_ && !any_groups_.Matches(index, aid)) return;
+            }
+            if constexpr (kHasAnyStateFilter) {
+                if (!MatchesStateFilters(index, aid, HasActiveDefaultEnableFilter())) return;
             }
             auto opt = optional_.Get(index, a, aid, row);
             EmitFast(index, req, opt, func);
         };
 
-        if (const auto* driver = required_.Smallest()) {
+        if (const auto* driver = SmallestDriver()) {
             const auto& entities = driver->Entities();
             for (std::size_t i = 0; i < entities.size(); ++i) {
                 const auto index = entities[i];
@@ -1038,6 +1468,9 @@ private:
             }
         } else {
             for (std::size_t aid : plan_->matched_aids) {
+                if constexpr (kHasChanged) {
+                    if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) continue;
+                }
                 auto& a = *world_->Archetypes()[aid];
                 const std::size_t rows = a.RowCount();
                 for (std::size_t row = 0; row < rows; ++row) {
@@ -1048,8 +1481,11 @@ private:
     }
 
     template<typename Required, typename Optional, typename Visitor>
-    bool EmitSerial(EntityId index, const Required& req, const Optional& opt, Visitor& visit,
+    bool EmitSerial(EntityId index, const Required& req, Optional opt, Visitor& visit,
                     std::size_t& skipped, std::size_t& taken) const {
+        if constexpr (kHasOptionalEnableMask) {
+            optional_.template MaskOptionalDisabled<IncludeDisabledFlag>(index, opt);
+        }
         const auto e = world_->EntityAtUnchecked(index);
         if constexpr (!kNoPredicate) {
             if (!detail::InvokeBound(predicate_, e, req, opt)) return true;
@@ -1066,7 +1502,10 @@ private:
     }
 
     template<typename Required, typename Optional, typename Visitor>
-    void EmitParallel(EntityId index, const Required& req, const Optional& opt, Visitor& visit) const {
+    void EmitParallel(EntityId index, const Required& req, Optional opt, Visitor& visit) const {
+        if constexpr (kHasOptionalEnableMask) {
+            optional_.template MaskOptionalDisabled<IncludeDisabledFlag>(index, opt);
+        }
         const auto e = world_->EntityAtUnchecked(index);
         if constexpr (!kNoPredicate) {
             if (!detail::InvokeBound(predicate_, e, req, opt)) return;
@@ -1079,21 +1518,32 @@ private:
         typename WorldT::VisitGuard guard(*world_);
         Prepare();
         if (take_ == 0) return;
+        if constexpr (kHasChanged) {
+            if (!changed_.AnyWorldChange(changed_versions_)) return;
+        }
 
         std::size_t skipped = 0;
         std::size_t taken = 0;
 
         if (!has_sparse_) {
+            const bool check_default_enable = HasActiveDefaultEnableFilter();
+            const bool need_state_check = kHasChanged || kHasExplicitEnabled ||
+                                          kHasExplicitDisabled || check_default_enable;
             for (std::size_t aid : plan_->matched_aids) {
+                if constexpr (kHasChanged) {
+                    if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) continue;
+                }
                 auto& a = *world_->Archetypes()[aid];
                 const std::size_t rows = a.RowCount();
                 if (rows == 0) continue;
                 const auto req_bases = required_.DenseColumns(a, aid);
                 const auto opt_bases = optional_.DenseColumns(a, aid);
                 for (std::size_t row = 0; row < rows; ++row) {
+                    const EntityId idx = a.entities[row];
+                    if (need_state_check && !MatchesStateFilters(idx, aid, check_default_enable)) continue;
                     auto req = required_.template DenseAt<false>(req_bases, row);
                     auto opt = optional_.template DenseAt<true>(opt_bases, row);
-                    if (!EmitSerial(a.entities[row], req, opt, visit, skipped, taken)) return;
+                    if (!EmitSerial(idx, req, opt, visit, skipped, taken)) return;
                 }
             }
             return;
@@ -1108,10 +1558,15 @@ private:
                     const auto index = entities[row];
                     auto req = required_.template SparseAt<T>(index, row);
                     if (!std::apply([](auto*... p) { return ((p != nullptr) && ...); }, req)) continue;
-                    auto exc = excluded_.template SparseAt<T>(index, row);
-                    if (std::apply([](auto*... p) { return ((p != nullptr) || ...); }, exc)) continue;
+                    if constexpr (kHasRequiredTags) {
+                        if (!required_tags_.ContainsAllSparse(index)) continue;
+                    }
+                    if (excluded_.ContainsAnySparse(index)) continue;
                     if constexpr (kHasAnyGroups) {
                         if (!any_groups_.MatchesAllSparse(index)) continue;
+                    }
+                    if constexpr (kHasAnyStateFilter) {
+                        if (!MatchesStateFilters(index, world_->EntityArchetype(index), HasActiveDefaultEnableFilter())) continue;
                     }
                     auto opt = optional_.template SparseAt<T>(index, row);
                     if (!EmitSerial(index, req, opt, visit, skipped, taken)) return;
@@ -1122,19 +1577,27 @@ private:
 
         auto row_visit = [&](EntityId index, std::size_t aid, std::size_t row) -> bool {
             if (!plan_->matches[aid]) return true;
+            if constexpr (kHasChanged) {
+                if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) return true;
+            }
+            if constexpr (kHasRequiredTags) {
+                if (!required_tags_.ContainsAll(index, aid)) return true;
+            }
             auto& a = *world_->Archetypes()[aid];
             auto req = required_.Get(index, a, aid, row);
             if (!std::apply([](auto*... p) { return ((p != nullptr) && ...); }, req)) return true;
-            auto exc = excluded_.Get(index, a, aid, row);
-            if (std::apply([](auto*... p) { return ((p != nullptr) || ...); }, exc)) return true;
+            if (excluded_.ContainsAny(index, aid)) return true;
             if constexpr (kHasAnyGroups) {
                 if (any_has_sparse_ && !any_groups_.Matches(index, aid)) return true;
+            }
+            if constexpr (kHasAnyStateFilter) {
+                if (!MatchesStateFilters(index, aid, HasActiveDefaultEnableFilter())) return true;
             }
             auto opt = optional_.Get(index, a, aid, row);
             return EmitSerial(index, req, opt, visit, skipped, taken);
         };
 
-        if (const auto* driver = required_.Smallest()) {
+        if (const auto* driver = SmallestDriver()) {
             const auto& entities = driver->Entities();
             for (std::size_t i = 0; i < entities.size(); ++i) {
                 const auto index = entities[i];
@@ -1142,6 +1605,9 @@ private:
             }
         } else {
             for (std::size_t aid : plan_->matched_aids) {
+                if constexpr (kHasChanged) {
+                    if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) continue;
+                }
                 auto& a = *world_->Archetypes()[aid];
                 const std::size_t rows = a.RowCount();
                 for (std::size_t row = 0; row < rows; ++row) {
@@ -1158,6 +1624,9 @@ private:
         std::size_t first = 0, total = 0;
         const bool single = pool.ThreadCount() <= 1;
         for (std::size_t aid : plan_->matched_aids) {
+            if constexpr (kHasChanged) {
+                if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) continue;
+            }
             const auto rows = world_->Archetypes()[aid]->RowCount();
             if (!rows) continue;
             if (single) {
@@ -1191,20 +1660,28 @@ private:
     void ExecuteParallel(ThreadPool& pool, Visitor&& visit) const {
         typename WorldT::VisitGuard guard(*world_);
         Prepare();
+        if constexpr (kHasChanged) {
+            if (!changed_.AnyWorldChange(changed_versions_)) return;
+        }
         auto run = [&](std::size_t count, auto&& body) {
             detail::ParallelFor(pool, count, [&](std::size_t begin, std::size_t end) {
                 for (auto i = begin; i < end; ++i) body(i);
             });
         };
         if (!has_sparse_) {
+            const bool check_default_enable = HasActiveDefaultEnableFilter();
+            const bool need_state_check = kHasChanged || kHasExplicitEnabled ||
+                                          kHasExplicitDisabled || check_default_enable;
             ForEachArchetypeRangeParallel(pool, [&](std::size_t aid, std::size_t begin, std::size_t end) {
                 auto& a = *world_->Archetypes()[aid];
                 const auto req_bases = required_.DenseColumns(a, aid);
                 const auto opt_bases = optional_.DenseColumns(a, aid);
                 for (auto row = begin; row < end; ++row) {
+                    const EntityId idx = a.entities[row];
+                    if (need_state_check && !MatchesStateFilters(idx, aid, check_default_enable)) continue;
                     auto req = required_.template DenseAt<false>(req_bases, row);
                     auto opt = optional_.template DenseAt<true>(opt_bases, row);
-                    EmitParallel(a.entities[row], req, opt, visit);
+                    EmitParallel(idx, req, opt, visit);
                 }
             });
             return;
@@ -1217,10 +1694,15 @@ private:
                     const auto index = entities[row];
                     auto req = required_.template SparseAt<T>(index, row);
                     if (!std::apply([](auto*... p) { return ((p != nullptr) && ...); }, req)) return;
-                    auto exc = excluded_.template SparseAt<T>(index, row);
-                    if (std::apply([](auto*... p) { return ((p != nullptr) || ...); }, exc)) return;
+                    if constexpr (kHasRequiredTags) {
+                        if (!required_tags_.ContainsAllSparse(index)) return;
+                    }
+                    if (excluded_.ContainsAnySparse(index)) return;
                     if constexpr (kHasAnyGroups) {
                         if (!any_groups_.MatchesAllSparse(index)) return;
+                    }
+                    if constexpr (kHasAnyStateFilter) {
+                        if (!MatchesStateFilters(index, world_->EntityArchetype(index), HasActiveDefaultEnableFilter())) return;
                     }
                     auto opt = optional_.template SparseAt<T>(index, row);
                     EmitParallel(index, req, opt, visit);
@@ -1230,18 +1712,26 @@ private:
         }
         auto row_visit = [&](EntityId index, std::size_t aid, std::size_t row) {
             if (!plan_->matches[aid]) return;
+            if constexpr (kHasChanged) {
+                if (!changed_.ArchetypeMayMatch(aid, changed_versions_)) return;
+            }
+            if constexpr (kHasRequiredTags) {
+                if (!required_tags_.ContainsAll(index, aid)) return;
+            }
             auto& a = *world_->Archetypes()[aid];
             auto req = required_.Get(index, a, aid, row);
             if (!std::apply([](auto*... p) { return ((p != nullptr) && ...); }, req)) return;
-            auto exc = excluded_.Get(index, a, aid, row);
-            if (std::apply([](auto*... p) { return ((p != nullptr) || ...); }, exc)) return;
+            if (excluded_.ContainsAny(index, aid)) return;
             if constexpr (kHasAnyGroups) {
                 if (any_has_sparse_ && !any_groups_.Matches(index, aid)) return;
+            }
+            if constexpr (kHasAnyStateFilter) {
+                if (!MatchesStateFilters(index, aid, HasActiveDefaultEnableFilter())) return;
             }
             auto opt = optional_.Get(index, a, aid, row);
             EmitParallel(index, req, opt, visit);
         };
-        if (const auto* driver = required_.Smallest()) {
+        if (const auto* driver = SmallestDriver()) {
             const auto& entities = driver->Entities();
             run(entities.size(), [&](std::size_t i) {
                 const auto index = entities[i];
@@ -1276,22 +1766,23 @@ private:
             any_sparse = detail::BoundAnyGroups<AnyGroupsList>::AnyGroupHasSparse(world_);
         }
         if (ListHasSparseId<RequiredList>() || ListHasSparseId<OptionalList>() ||
-            ListHasSparseId<ExcludedList>() || any_sparse) {
+            ListHasSparseId<ExcludedList>() || ListHasSparseId<RequiredTagsList>() || any_sparse) {
             throw EkitException(
                 "ekit: ForEachBatch requires every queried component (required, optional, "
-                "excluded and WithAny) to be dense (archetype SoA). Access sparse components inside "
+                "excluded, WithAny and WithTag) to be dense (archetype SoA). Access sparse components inside "
                 "the callback via world.TryGet/Get instead, or use ForEach for sparse filters.");
         }
     }
 
-    Query(WorldT& world, PredicateT pred, std::size_t skip = 0, std::size_t take = detail::kNpos)
-        : world_(&world), predicate_(std::move(pred)), skip_(skip), take_(take) {}
+    Query(WorldT& world, PredicateT pred, std::size_t skip = 0, std::size_t take = detail::kNpos,
+          std::array<ChangeVersion, kChangedCount> changed_versions = {})
+        : world_(&world), predicate_(std::move(pred)), skip_(skip), take_(take),
+          changed_versions_(changed_versions) {}
 
-    template<typename, typename, typename, typename, typename, typename>
+    template<typename, typename, typename, typename, typename, typename, typename,
+             typename, typename, typename, bool>
     friend class Query;
 
-    // Shared plan cache snapshot; keeps the objects pointed to by the
-    // bindings and by plan_ alive as long as this query uses them.
     mutable std::shared_ptr<const typename WorldT::QueryCache> cache_;
     mutable bool has_sparse_ = false;
     mutable bool all_sparse_ = false;
@@ -1300,12 +1791,17 @@ private:
     mutable detail::BoundComponents<OptionalList> optional_;
     mutable detail::BoundComponents<ExcludedList> excluded_;
     mutable detail::BoundAnyGroups<AnyGroupsList> any_groups_;
+    mutable detail::BoundComponents<RequiredTagsList> required_tags_;
+    mutable detail::BoundChangedFilters<ChangedList> changed_;
+    mutable detail::BoundComponents<EnabledList> enabled_filter_;
+    mutable detail::BoundComponents<DisabledList> disabled_filter_;
     mutable const typename WorldT::QueryCache::Plan* plan_ = nullptr;
 
     WorldT* world_;
     mutable PredicateT predicate_;
     std::size_t skip_ = 0;
     std::size_t take_ = detail::kNpos;
+    std::array<ChangeVersion, kChangedCount> changed_versions_{};
 };
 
 } // namespace ekit
