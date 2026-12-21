@@ -43,9 +43,11 @@ inline void Fail(const char* file, int line, const std::string& message) {
 inline int RunAll() {
     for (auto& test : Registry()) {
         std::printf("[ RUN  ] %s\n", test.name.c_str());
+        std::fflush(stdout);
         try {
             test.fn();
             std::printf("[  OK  ] %s\n", test.name.c_str());
+            std::fflush(stdout);
         } catch (const std::exception& ex) {
             ++FailCount();
             std::printf("[ FAIL ] %s  unexpected exception: %s\n", test.name.c_str(), ex.what());

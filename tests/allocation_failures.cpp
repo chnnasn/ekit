@@ -109,6 +109,33 @@ TEST(scheduler_recovers_from_caller_allocation_failure) {
     }
     CHECK(failures > 0);
 }
+
+TEST(create_many_rolls_back_on_allocation_failure) {
+    bool reached_success = false;
+    for (int fail_after = 0; fail_after < 64; ++fail_after) {
+        ekit::World world;
+        world.RegisterSparseComponent<Value>();
+        allocations_before_failure = fail_after;
+        try {
+            auto batch = world.CreateMany(256);
+            allocations_before_failure = -1;
+            CHECK(batch.size() == 256);
+            CHECK(world.GetAliveEntityCount() == 256);
+            reached_success = true;
+            break;
+        } catch (const std::bad_alloc&) {
+            allocations_before_failure = -1;
+        }
+        CHECK(world.GetAliveEntityCount() == 0);
+        for (const auto& a : world.Archetypes()) {
+            CHECK(a->RowCount() == 0);
+        }
+        auto recovered = world.CreateMany(4);
+        CHECK(recovered.size() == 4);
+        CHECK(world.GetAliveEntityCount() == 4);
+    }
+    CHECK(reached_success);
+}
 } // namespace
 
 int main() { return testfw::RunAll(); }
