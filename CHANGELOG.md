@@ -4,6 +4,111 @@ All notable changes to ekit are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-21
+
+Production **v1.0.0** release unifying the v0.1–v0.8 ECS architecture into a complete, header-only C++20 library with zero third-party runtime dependencies.
+
+### Added
+
+- **World & Engine Ergonomics**:
+  - `World::ClearName(Entity)` to remove an entity's registered name cleanly without destroying the entity.
+- **CMake Packaging & Build Options**:
+  - Full `find_package(ekit CONFIG REQUIRED)` package config and install support (`ekitConfig.cmake`, `ekitConfigVersion.cmake`, `ekitTargets.cmake`, exported `ekit::ekit` target).
+  - CMake configuration options: `EKIT_INSTALL`, `EKIT_ENABLE_ASSERTS` (`AUTO`/`ON`/`OFF`), `EKIT_ENABLE_PROFILING`, `EKIT_ENABLE_VALIDATION`, and `EKIT_ENABLE_SANITIZERS`.
+- **Verification & CI**:
+  - End-to-end engine integration test suite (`tests/v09_engine_integration.cpp`), multi-TU ODR verification (`ekit_multi_tu_tests`), and compile-fail diagnostic tests verifying readable `static_assert` messages.
+  - Cross-platform GitHub Actions CI matrix covering Windows (MSVC Debug/Release, clang-cl Release), Linux (GCC Debug, GCC/Clang Release with ASan+UBSan), and macOS (AppleClang Release).
+
+## [0.8.0] - 2026-12-21
+
+Diagnostics, C++20 concepts, runtime profiling, and structural validation.
+
+### Added
+
+- **Versioning & Compile-Time Configuration**:
+  - `include/ekit/version.hpp`: `EKIT_VERSION_MAJOR`, `EKIT_VERSION_MINOR`, `EKIT_VERSION_PATCH`, `EKIT_VERSION_STRING`, `EKIT_VERSION_NUMBER`, `VersionInfo`, `kVersion`, and `GetVersion()`.
+  - `include/ekit/config.hpp`: zero-overhead feature toggles (`EKIT_ENABLE_ASSERTS`, `EKIT_ENABLE_PROFILING`, `EKIT_ENABLE_VALIDATION`) and `EKIT_ASSERT(cond, msg)`.
+- **C++20 Concepts** (`include/ekit/concepts.hpp`):
+  - `Component`, `TagComponent`, `ComponentOrTag`, `DenseComponent`, `SparseComponent`, `EnableableComponent`, `ResourceType`, and `SystemType` aligned 1:1 with `World` and `Scheduler` compile-time requirements.
+- **Diagnostics, Profiling & Validation** (`include/ekit/diagnostics.hpp`):
+  - `Query::Explain()` returning `QueryExplainPlan` (required/excluded/any-of/optional/changed components, driving storage, matched archetype count, candidate entity count, formatted output).
+  - Opt-in `Scheduler::EnableProfiling(bool)`, `ResetProfile()`, and `GetProfile()` returning `SchedulerProfile` / `SystemProfileEntry` with per-system last/avg/max/total timing, run/skip counts, and `FormatTable()`.
+  - `World::Validate()`, `World::ValidateEntity(Entity)`, and `World::ValidateStorage<T>()` (`WorldValidator`, `ValidationReport`, `ValidationIssue`) checking entity liveness, generation/name maps, archetype/row invariants, sparse storage consistency, and enableable bitsets.
+- **Tests**:
+  - Diagnostics, concepts, profiling, and validation test suite (`tests/v08_diagnostics.cpp`).
+
+## [0.7.0] - 2026-12-21
+
+Opt-in runtime reflection, endian-explicit binary serialization, and full/delta world snapshots.
+
+### Added
+
+- **Runtime Reflection** (`include/ekit/reflection.hpp`):
+  - Opt-in `ReflectionRegistry` with fluent `Reflect<T>(name).StableId(...).SchemaVersion(...).Field(...).Range(...).ReadOnly(...).Tooltip(...)` registration.
+  - Persistent `StableTypeId` with compile-time 64-bit FNV-1a `HashStableTypeName(std::string_view)`, `SchemaVersion`, `PropertyKind`, `PropertyInfo`, and `ReflectedTypeInfo`.
+  - `InspectEntity` and `InspectEntityMutable` (when the mutable callback returns `bool` and yields `true`, automatically calls `World::MarkChanged` if change tracking is enabled).
+- **Binary Serialization & Snapshots** (`include/ekit/snapshot.hpp`):
+  - Endian-explicit little-endian `BinaryWriter` and `BinaryReader` with strict bounds checks.
+  - `ComponentSerializer<T>` with safe default serialization for trivially copyable types, explicit `static_assert` refusal for non-trivially-copyable types without specialization, and optional `Remap(T&, const SnapshotEntityMap&)` hook.
+  - `WorldSnapshot` and `DeltaSnapshot` with magic headers, format versions, 64-bit FNV-1a payload checksums (`Validate()`), and self-contained `ToBytes()` / `FromBytes()` encoding.
+  - `SnapshotManager` (`RegisterSerializable<T>`, `CaptureSnapshot`, `RestoreSnapshot`, `CaptureDelta`, `ApplyDelta`) supporting schema version migration, cross-entity handle remapping (`SnapshotEntityMap`), and Phase 1 structural + dry-run deserialization validation guaranteeing strong exception safety before mutating `World`.
+- **Tests**:
+  - Reflection, binary archive, full snapshot, delta snapshot, schema migration, and corruption-rejection suite (`tests/v07_features.cpp`).
+
+## [0.6.0] - 2026-12-21
+
+Per-entity dynamic buffers, scene hierarchy relationships, and prefab instantiation.
+
+### Added
+
+- **DynamicBuffer** (`include/ekit/dynamic_buffer.hpp`):
+  - `DynamicBuffer<T, InlineCap = 8>` with Small Buffer Optimization (SBO) inline storage and automatic heap spill, supporting non-trivial, copy-only, over-aligned, and move-only element types with strong exception safety.
+  - `World` and free helper APIs: `RegisterBuffer`, `IsBufferRegistered`, `AddBuffer`, `GetBuffer`, `TryGetBuffer`, `HasBuffer`, and `RemoveBuffer`.
+- **Scene Hierarchy & Relationships** (`include/ekit/relationship.hpp`):
+  - Built-in `Parent` and `Children` sparse components and stateless `Hierarchy` utility: `RegisterHierarchy`, `SetParent`, `RemoveParent`, `GetParent`, `GetChildren`, `ForEachChild`, `ForEachDescendant`, `DestroyHierarchy` (`DestroyHierarchyPolicy::DestroySubtree` / `OrphanChildren`), and `ValidateHierarchy`.
+  - Ancestor-walk cycle prevention (`std::logic_error`) and atomic rollback on failure.
+- **Prefab & Entity Cloning** (`include/ekit/prefab.hpp`):
+  - `ComponentTraits<T>` with `ClonePolicy` (`Copy`, `DeepCopy`, `Shared`, `Reinitialize`, `Skip`, `RemapEntity`) plus optional custom `Clone(const T&)` and `RemapEntities(T&, const EntityRemap&)` hooks.
+  - Reusable flat `EntityRemap`, `CloneRegistry` (`RegisterCloneable<T>`, `RegisterCloneables<Ts...>`, `Clone`, `BeginClone`, `CreatePrefab`, `Instantiate`, `InstantiateMany`), fluent `CloneBuilder` (`Without<Ts...>`, `WithHierarchy`, `StripPrefabTag`, `Create`, `CreateMany`), and `PrefabTag`.
+- **Tests**:
+  - DynamicBuffer, Hierarchy, and Prefab/Clone test suite (`tests/v06_features.cpp`).
+
+## [0.5.0] - 2026-12-21
+
+Custom `std::pmr` allocators, memory statistics, and opt-in Unity DOTS-style SoA chunk storage.
+
+### Added
+
+- **Custom Allocators & Memory Telemetry** (`include/ekit/memory.hpp`):
+  - `WorldConfig` (`memory_resource`, `dense_backend`, `chunk_size_bytes`, `chunk_alignment`), `DenseStorageBackend` (`Contiguous`, `Chunked`), `MemoryCategory`, and `MemoryStatistics`.
+  - `TrackingMemoryResource` (thread-safe `std::pmr::memory_resource` tracking live bytes, peak bytes, and allocation/deallocation counts) and `LinearScratchResource` (monotonic scratch arena with `Reset()` / `Release()`).
+  - `World(WorldConfig)` constructor and `World::GetMemoryStatistics()`.
+- **Fixed-Size SoA Chunk Storage** (`include/ekit/chunk.hpp`):
+  - Opt-in `ChunkPool` (8/16/32/64 KiB presets) and `ChunkArchetype` with packed chunks, O(1) row allocation/swap-remove, `ChunkView` / `ConstChunkView`, `ForEachChunk`, `ForEachChunkChangedSince`, and chunk-level column change version tracking.
+  - Full support for over-aligned columns (largest-alignment-first placement) and dedicated single-entity blocks for oversized components.
+- **Tests**:
+  - Allocator, memory statistics, and chunk storage test suite (`tests/v05_chunk_memory.cpp`).
+
+## [0.4.0] - 2026-12-21
+
+Scheduler phases, explicit ordering, system lifecycle hooks, external executors, and configurable parallel scheduling.
+
+### Added
+
+- **System Groups & Explicit Ordering**:
+  - Built-in `SystemGroup` tags (`DefaultSystemGroup`, `InitializationGroup`, `SimulationGroup`, `LateUpdateGroup`, `PresentationGroup`, `CleanupGroup`), custom group tags, `using UpdateInGroup = ...`, and `Scheduler::AddGroup<G>()`.
+  - Explicit `using UpdateBefore = TypeList<...>` and `using UpdateAfter = TypeList<...>` ordering constraints.
+  - Actionable cycle diagnostics reporting exact participating systems and edge reasons (group boundaries, `UpdateBefore`/`UpdateAfter`, component dataflow, resource dataflow).
+- **Lifecycle Hooks & Conditional Execution**:
+  - Optional per-system `OnCreate(World&)`, `OnStart(World&)`, `OnStop(World&)`, and `OnDestroy(World&)` hooks driven by `Scheduler::Initialize(world)`, `Stop(world)`, and `Shutdown(world)` (with lazy initialization on `Run`).
+  - Conditional updates via `using RequireForUpdate = TypeList<...>` (skipping `Execute` when required components or tags have zero instances).
+- **External Executors & Parallel Scheduling Options**:
+  - External executor integration: `Scheduler(ThreadPool&)`, `Scheduler(ITaskExecutor&)`, `Scheduler::SetExecutor(ThreadPool&)`, `SetExecutor(ITaskExecutor&)`, and custom dispatch callbacks.
+  - Nested-parallelism-safe `ThreadPool::HelpWait` and `TryRunOne` with bounded recursion depth.
+  - `ParallelOptions` (`ParallelScheduleMode::Auto`, `FixedBatch`, `Deterministic`; `min_batch_size`, `max_batch_size`) for `ParallelFor` and `Query::ForEachParallel`.
+- **Tests**:
+  - Scheduler groups, lifecycle, external executor, and parallel scheduling test suite (`tests/v04_features.cpp`).
+
 ## [0.3.0] - 2026-12-21
 
 Incremental ECS capabilities: zero-size tags, change & removal tracking, enableable components, world resources, deferred events, reactive observers, and world statistics.
@@ -149,5 +254,13 @@ First public release.
 - Scheduler: two writers of the same component no longer form a dependency cycle (serialized by registration order instead).
 - Boids spatial grid sorts each cell by entity id so neighbor accumulation (and therefore the whole simulation) is fully deterministic.
 
-[Unreleased]: https://github.com/chnnasn/ekit/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/chnnasn/ekit/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/chnnasn/ekit/releases/tag/v1.0.0
+[0.8.0]: https://github.com/chnnasn/ekit/releases/tag/v0.8.0
+[0.7.0]: https://github.com/chnnasn/ekit/releases/tag/v0.7.0
+[0.6.0]: https://github.com/chnnasn/ekit/releases/tag/v0.6.0
+[0.5.0]: https://github.com/chnnasn/ekit/releases/tag/v0.5.0
+[0.4.0]: https://github.com/chnnasn/ekit/releases/tag/v0.4.0
+[0.3.0]: https://github.com/chnnasn/ekit/releases/tag/v0.3.0
+[0.2.0]: https://github.com/chnnasn/ekit/releases/tag/v0.2.0
 [0.1.0]: https://github.com/chnnasn/ekit/releases/tag/v0.1.0

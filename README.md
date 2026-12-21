@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Ekit** is a header-only **C++20 ECS** (Entity-Component-System) library for game
+**Ekit** (`v1.0.0`) is a header-only **C++20 ECS** (Entity-Component-System) library for game
 engines. It combines dense archetype columns and per-type paged sparse sets with a fluent API influenced by
 C# LINQ and Unity DOTS. The project focuses on keeping common ECS operations readable
 while avoiding type erasure and per-entity virtual dispatch in query iteration.
@@ -121,8 +121,8 @@ A runnable tour of the ergonomic surface lives in
 - **Entity** — strong-typed, generation-based handle with dangling-handle safety
   (`Entity::Null`, `IsAlive`, automatic slot recycling with generation bumps).
 - **Component** — declare a component with the macro or specialize `ekit::IsComponent<T>` for an external type. `RegisterComponent<T>()` uses dense archetype columns for trivially copyable types. `RegisterSparseComponent<T>()` uses per-type paged storage and supports owning components.
-- **World** — entity `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`, component `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / Edit / ClearComponent / TrimExcess / GetStorageStatistics`, zero-size tags (`EKIT_TAG`, `RegisterTag / RegisterSparseTag / AddTag / RemoveTag / HasTag`), opt-in change/removal tracking (`EnableChangeTracking / MarkChanged / DidChange / Removed`), enableable components (`EKIT_ENABLEABLE`, `Enable / Disable / SetEnabled / IsEnabled`), world resources (`EKIT_RESOURCE`, `RegisterResource / GetResource / TryGetResource / SetResource / RemoveResource`), `GetStatistics`, named entities, batch registration, `ClearAll`.
-- **Query** — fluent queries with `Where / With / WithAny / WithTag / Without / WithoutTag / Optional / Changed / Enabled / Disabled / IncludeDisabled / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce`,
+- **World** — configurable via `WorldConfig`, entity `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`, component `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / Edit / ClearComponent / TrimExcess / GetStorageStatistics`, per-entity `DynamicBuffer` (`RegisterBuffer / AddBuffer / GetBuffer`), zero-size tags (`EKIT_TAG`, `RegisterTag / RegisterSparseTag / AddTag / RemoveTag / HasTag`), opt-in change/removal tracking (`EnableChangeTracking / MarkChanged / DidChange / Removed`), enableable components (`EKIT_ENABLEABLE`, `Enable / Disable / SetEnabled / IsEnabled`), world resources (`EKIT_RESOURCE`, `RegisterResource / GetResource / TryGetResource / SetResource / RemoveResource`), named entities (`Create(name) / SetName / GetName / ClearName / FindByName`), `GetStatistics`, `GetMemoryStatistics`, `Validate / ValidateEntity / ValidateStorage<T>`, batch registration, and `ClearAll`.
+- **Query** — fluent queries with `Where / With / WithAny / WithTag / Without / WithoutTag / Optional / Changed / Enabled / Disabled / IncludeDisabled / Skip / Take / Compile / Explain / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce`,
   iterating the smallest matching storage with O(1) / O(archetypes) fast paths:
   ```cpp
   world.Query<Position, Velocity>()
@@ -138,14 +138,15 @@ A runnable tour of the ergonomic surface lives in
   ```
   Required components are passed by reference; optional components as pointers
   (`nullptr` when absent); the `Entity` handle is optional and comes first.
-- **Data-parallel query & thread pool** — `ekit::ThreadPool` plus
-  `Query::ForEachParallel(pool, fn)` split the smallest storage into chunks and run
-  them concurrently (dynamic atomic work stealing, so per-entity cost stays balanced).
+- **Data-parallel query & thread pool** — `ekit::ThreadPool` (with nested-parallelism-safe `HelpWait` / `TryRunOne`) plus
+  `Query::ForEachParallel(pool, fn[, options])` split the smallest storage into chunks and run
+  them concurrently. Configure scheduling via `ekit::ParallelOptions` (`ParallelScheduleMode::Auto`, `FixedBatch`, or `Deterministic`, plus `min_batch_size` / `max_batch_size`).
   The callback must only touch the entity's own components:
   ```cpp
   ekit::ThreadPool pool(0);                 // 0 == hardware concurrency
+  ekit::ParallelOptions opts{.min_batch_size = 64, .mode = ekit::ParallelScheduleMode::Deterministic};
   world.Query<Position, Velocity>()
-       .ForEachParallel(pool, [](Position& p, Velocity& v) { p.x += v.vx; });
+       .ForEachParallel(pool, [](Position& p, Velocity& v) { p.x += v.vx; }, opts);
   ```
 - **System & Scheduler** — systems declare `Reads` / `Writes` and optional `ReadResources` / `WriteResources`; the scheduler builds a
   unified component + resource dependency DAG and executes independent systems in parallel on an internal thread pool. Reactive systems declare `Observe` + `OnAdded / OnChanged / OnRemoved` via `Scheduler::AddReactiveSystem`:
@@ -166,6 +167,8 @@ A runnable tour of the ergonomic surface lives in
   The default ordering runs producers before consumers. Systems that both update a component
   run in registration order when their other dependencies permit it. Contradictory dataflow raises an exception.
   Use `Scheduler(4, ScheduleOrder::Registration)` to order all conflicting accesses by registration.
+
+  > **Cross-group read -> cleanup note:** Under `ScheduleOrder::Dependency` (default), every writer of a component/resource adds a hard `writer -> reader` dataflow edge. If an earlier `SystemGroup` (e.g. `SimulationGroup`) reads component `C` and a later group (e.g. `CleanupGroup`) writes or clears `C`, the group boundary (`SimulationGroup -> CleanupGroup`) and dataflow edge (`CleanupGroup -> SimulationGroup`) form a contradiction cycle with an actionable diagnostic. For cross-group read-then-cleanup pipelines, construct the scheduler with `ScheduleOrder::Registration` so conflict tie-breaking respects hard group boundaries.
 - **Event & Reactive Observer** — `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)` (RAII) / `world.Emit<T>(args...)` with allocation-free intrusive-list unsubscribe, thread-safe deferred `Enqueue<T>` / `FlushEvents<T>`, and deduplicating `world.Observe<T>().OnAdd().OnUpdate().OnRemove()`:
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };
@@ -186,6 +189,147 @@ A runnable tour of the ergonomic surface lives in
 Each concurrent caller should build its own query object. Queries share World-level plans,
 but each query maintains its own bindings and predicate. A const World supplies read-only
 component references and optional pointers.
+
+### Scheduler groups, lifecycle & external executors (v0.4.0)
+
+Organize systems into explicit execution phases (`InitializationGroup`, `SimulationGroup`, `LateUpdateGroup`, `PresentationGroup`, `CleanupGroup`, or custom tag structs), constrain fine-grained order with `UpdateBefore` / `UpdateAfter`, skip empty updates with `RequireForUpdate`, attach optional `OnCreate` / `OnStart` / `OnStop` / `OnDestroy` hooks (`Initialize`, `Stop`, `Shutdown`), and bind an external `ThreadPool` or `ITaskExecutor`:
+
+```cpp
+struct PhysicsSystem {
+    using UpdateInGroup = ekit::SimulationGroup;
+    using Reads  = ekit::TypeList<Velocity>;
+    using Writes = ekit::TypeList<Position>;
+    using RequireForUpdate = ekit::TypeList<Position, Velocity>;
+
+    void OnCreate(ekit::World&) {}
+    void OnStart(ekit::World&) {}
+    void Execute(ekit::World& world) {
+        world.ForEach<Position, Velocity>([](Position& p, const Velocity& v) { p.x += v.vx; });
+    }
+    void OnStop(ekit::World&) {}
+    void OnDestroy(ekit::World&) {}
+};
+
+struct CameraFollowSystem {
+    using UpdateInGroup = ekit::LateUpdateGroup;
+    using UpdateAfter   = ekit::TypeList<PhysicsSystem>;
+    using Reads         = ekit::TypeList<Position>;
+    void Execute(ekit::World&) { /* ... */ }
+};
+
+ekit::ThreadPool shared_pool(4);
+ekit::Scheduler scheduler(shared_pool); // or Scheduler(my_task_executor) / scheduler.SetExecutor(...)
+scheduler.AddGroup<ekit::InitializationGroup>()
+         .AddGroup<ekit::SimulationGroup>()
+         .AddGroup<ekit::LateUpdateGroup>()
+         .AddGroup<ekit::PresentationGroup>()
+         .AddGroup<ekit::CleanupGroup>()
+         .AddSystem(PhysicsSystem{})
+         .AddSystem(CameraFollowSystem{});
+
+scheduler.Initialize(world);
+scheduler.Run(world);
+scheduler.Stop(world);
+scheduler.Shutdown(world);
+```
+
+### Custom allocators & SoA chunk storage (v0.5.0)
+
+Pass `WorldConfig` to configure a custom `std::pmr::memory_resource` (such as `TrackingMemoryResource` or `LinearScratchResource`) and inspect categorized usage via `World::GetMemoryStatistics()`. Opt into Unity DOTS-style fixed-size SoA `ChunkPool` + `ChunkArchetype` storage (8/16/32/64 KiB presets, over-aligned column placement, and dedicated blocks for oversized components) with chunk-level change filtering:
+
+```cpp
+ekit::TrackingMemoryResource tracker;
+ekit::WorldConfig cfg;
+cfg.memory_resource = &tracker;
+ekit::World world(cfg);
+auto mem = world.GetMemoryStatistics();
+
+// Opt-in SoA Chunk storage
+ekit::ChunkPool pool(&tracker);
+ekit::ChunkArchetype chunks({
+    {world.RegisterComponent<Position>(), sizeof(Position), alignof(Position)},
+    {world.RegisterComponent<Velocity>(), sizeof(Velocity), alignof(Velocity)},
+}, ekit::kDefaultChunkSizeBytes, &pool);
+
+chunks.ForEachChunk([](ekit::ChunkView& chunk) {
+    auto pos = chunk.ColumnSpan<Position>();
+    auto vel = chunk.ColumnSpan<Velocity>();
+    for (std::size_t i = 0; i < chunk.Count(); ++i) pos[i].x += vel[i].vx;
+});
+// Skip unchanged chunks using chunk-level column versions:
+chunks.ForEachChunkChangedSince(0, last_version, [](ekit::ChunkView& chunk) { /* ... */ });
+```
+
+### DynamicBuffer, hierarchy & prefabs (v0.6.0)
+
+- **DynamicBuffer**: `DynamicBuffer<T, InlineCap = 8>` stores up to `InlineCap` elements inline (SBO, zero heap allocations) before spilling to heap; supports non-trivial, over-aligned, and move-only elements.
+- **Hierarchy**: explicit `Parent` / `Children` sparse components with cycle prevention and atomic rollback via `Hierarchy::RegisterHierarchy`, `SetParent`, `GetParent`, `ForEachChild`, `ForEachDescendant`, `DestroyHierarchy`, and `ValidateHierarchy`.
+- **Prefabs & Cloning**: customize per-component cloning with `ComponentTraits<T>` (`ClonePolicy::Copy`, `DeepCopy`, `Shared`, `Reinitialize`, `Skip`, `RemapEntity`), `CloneRegistry`, `CloneBuilder`, `PrefabTag`, `CreatePrefab`, `Instantiate`, and `InstantiateMany` with automatic `EntityRemap`.
+
+```cpp
+struct Waypoint { float x, y; };
+world.RegisterBuffer<Waypoint, 4>();
+auto unit = world.Create("unit");
+auto& path = world.AddBuffer<Waypoint, 4>(unit);
+path.Add({1.f, 0.f});
+
+ekit::Hierarchy::RegisterHierarchy(world);
+auto squad = ekit::CreatePrefab(world, "squad_prefab");
+auto member = world.Create();
+ekit::Hierarchy::SetParent(world, member, squad);
+
+ekit::CloneRegistry cloner;
+cloner.RegisterCloneables<Position, Velocity>();
+auto instances = cloner.InstantiateMany(world, squad, 16); // strips PrefabTag, rebuilds hierarchy & remaps Entities
+```
+
+### Runtime reflection & binary snapshots (v0.7.0)
+
+Opt into zero-overhead runtime reflection (`ReflectionRegistry`) for editor inspectors and endian-explicit binary snapshots (`SnapshotManager`) for save games, rollback, or network sync:
+
+```cpp
+ekit::ReflectionRegistry reflection;
+reflection.Reflect<Position>("game.Position")
+          .StableId(ekit::HashStableTypeName("game.Position"))
+          .SchemaVersion(1)
+          .Field("x", &Position::x).Range(-1000.0, 1000.0).Tooltip("World X")
+          .Field("y", &Position::y).ReadOnly(false);
+
+// Mutable inspection: returning true automatically calls World::MarkChanged when tracked
+reflection.InspectEntityMutable(world, unit, [](const ekit::ReflectedTypeInfo& info, void* data) {
+    (void)info; (void)data;
+    return false;
+});
+
+ekit::SnapshotManager snapshots;
+snapshots.RegisterSerializable<Position>(reflection); // or explicit StableTypeId & SchemaVersion
+
+ekit::WorldSnapshot full = snapshots.CaptureSnapshot(world);
+std::vector<std::byte> wire = full.ToBytes();          // FNV-1a checksum + little-endian header
+auto restored_snap = ekit::WorldSnapshot::FromBytes(wire);
+auto entity_map = snapshots.RestoreSnapshot(target_world, restored_snap); // Phase-1 dry-run validated
+
+// Incremental delta sync built on change/removal tracking
+auto delta = snapshots.CaptureDelta(world, full.header.world_change_version);
+snapshots.ApplyDelta(target_world, delta, entity_map);
+```
+
+### Diagnostics, C++20 concepts & versioning (v0.8.0–v1.0.0)
+
+- **Version & Config**: `version.hpp` (`EKIT_VERSION_MAJOR/MINOR/PATCH/STRING`, `ekit::GetVersion()`) and `config.hpp` (`EKIT_ASSERT`, zero-overhead toggles `EKIT_ENABLE_ASSERTS`, `EKIT_ENABLE_PROFILING`, `EKIT_ENABLE_VALIDATION`).
+- **Concepts** (`concepts.hpp`): `ekit::Component`, `ekit::DenseComponent`, `ekit::SparseComponent`, `ekit::TagComponent`, `ekit::EnableableComponent`, `ekit::ResourceType`, and `ekit::SystemType`.
+- **Query plan, profiling & validation** (`diagnostics.hpp`):
+  ```cpp
+  auto plan = world.Query<Position, Velocity>().Without<Disabled>().Explain();
+  std::cout << plan.Format();
+
+  scheduler.EnableProfiling(true);
+  scheduler.Run(world);
+  std::cout << scheduler.GetProfile().FormatTable();
+
+  auto report = world.Validate(); // or ValidateEntity(e) / ValidateStorage<Position>()
+  EKIT_ASSERT(report.ok, report.Format().c_str());
+  ```
 
 ## Scene integration
 
@@ -254,18 +398,35 @@ Header-only component, event and World identifiers can be allocated separately i
 DLLs or shared objects. Keep registration and operations on a World in the same module,
 and use application-defined IDs for data exchanged across module boundaries.
 
-Header-only, zero runtime dependencies:
+Header-only, zero runtime dependencies (`v1.0.0`):
 
-- **CMake**
+- **CMake (`find_package`)**
+  ```cmake
+  # Install ekit once:
+  #   cmake -S ekit -B ekit/build -DEKIT_INSTALL=ON -DCMAKE_INSTALL_PREFIX=/path/to/prefix
+  #   cmake --install ekit/build
+  find_package(ekit CONFIG REQUIRED)
+  target_link_libraries(app PRIVATE ekit::ekit)
+  ```
+- **CMake (`add_subdirectory`)**
   ```cmake
   add_subdirectory(ekit)
   target_link_libraries(app PRIVATE ekit::ekit)
   ```
 - **Manual**: add `include/` to your include path and `#include <ekit/ekit.hpp>`.
 
-Requires C++20 (MSVC 19.29+, GCC 11+, Clang 14+).
+Requires C++20 (MSVC 19.29+, GCC 11+, Clang 14+, AppleClang 14+).
 
-When integrated with `add_subdirectory`, the tests and examples are disabled by default. Enable `EKIT_BUILD_TESTS`, `EKIT_BUILD_EXAMPLES` or `EKIT_BUILD_BOIDS` to build the corresponding targets.
+When integrated with `add_subdirectory`, tests and examples are disabled by default. Available CMake options:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `EKIT_INSTALL` | `ON` (standalone) | Generate install rules and `ekitConfig.cmake` package export |
+| `EKIT_ENABLE_ASSERTS` | `AUTO` | Runtime assertions (`AUTO` = Debug on / Release off, `ON`, `OFF`) |
+| `EKIT_ENABLE_PROFILING` | `OFF` | Define `EKIT_ENABLE_PROFILING=1` for opt-in profiling hooks |
+| `EKIT_ENABLE_VALIDATION` | `OFF` | Define `EKIT_ENABLE_VALIDATION=1` for extra structural validation |
+| `EKIT_ENABLE_SANITIZERS` | `OFF` | Enable ASan + UBSan on GCC/Clang test targets |
+| `EKIT_BUILD_TESTS` / `EKIT_BUILD_EXAMPLES` / `EKIT_BUILD_BOIDS` | `${EKIT_STANDALONE}` | Build test suites, examples, or the Boids case study |
 
 ## Case study: Boids
 
@@ -308,6 +469,11 @@ Sequential updates and frequent changes in component membership favor different 
 
 Both Release test executables passed ten consecutive runs. Each run of the main suite executed 112 cases and passed 628,968 checks (including 105,000 randomized ECS consistency operations across three seeds). The allocation-failure suite executed four cases and passed 167 checks per run.
 
+- v0.8.0–v1.0.0 tests cover C++20 concepts (`concepts.hpp`), `Query::Explain()`, `Scheduler::EnableProfiling()` / `GetProfile()`, `World::Validate()` / `ValidateEntity()` / `ValidateStorage<T>()`, `World::ClearName()`, end-to-end engine integration (`tests/v09_engine_integration.cpp`), multi-TU ODR linkage (`ekit_multi_tu_tests`), and compile-fail diagnostic tests. Cross-platform CI runs on Windows (MSVC Debug/Release, clang-cl Release), Linux (GCC Debug, GCC/Clang Release with ASan+UBSan), and macOS (AppleClang Release).
+- v0.7.0 tests cover `ReflectionRegistry` (`Reflect<T>`, `Field`/`Range`/`ReadOnly`/`Tooltip`, `InspectEntity`, `InspectEntityMutable` auto-change-tracking), endian-explicit `BinaryWriter`/`BinaryReader`, `WorldSnapshot` & `DeltaSnapshot` (`ToBytes`/`FromBytes`, FNV-1a checksums), schema migration, entity remapping, and corruption rejection (`tests/v07_features.cpp`).
+- v0.6.0 tests cover `DynamicBuffer<T, InlineCap>` (SBO, heap spill, move-only/over-aligned types), `Hierarchy` (`SetParent`, cycle rejection, `ForEachChild`/`ForEachDescendant`, `DestroyHierarchy`, `ValidateHierarchy`), and `CloneRegistry`/`CloneBuilder`/`PrefabTag`/`InstantiateMany` (`tests/v06_features.cpp`).
+- v0.5.0 tests cover `WorldConfig`, `TrackingMemoryResource`, `LinearScratchResource`, `World::GetMemoryStatistics()`, and `ChunkPool`/`ChunkArchetype` (`ForEachChunk`, `ForEachChunkChangedSince`, over-aligned & oversized components) (`tests/v05_chunk_memory.cpp`).
+- v0.4.0 tests cover `SystemGroup` phases, `UpdateBefore`/`UpdateAfter`, actionable cycle diagnostics, `OnCreate`/`OnStart`/`OnStop`/`OnDestroy` lifecycle hooks, `RequireForUpdate`, external `ThreadPool`/`ITaskExecutor` dispatch, nested-safe `HelpWait`, and `ParallelOptions` (`tests/v04_features.cpp`).
 - v0.3.0 tests cover zero-size dense & sparse tags (`EKIT_TAG`, `WithTag`/`WithoutTag`), opt-in change & removal tracking (`EnableChangeTracking`, `Edit<T>`, `Changed<T>`, `Removed<T>`), enableable components (`EKIT_ENABLEABLE`, `IncludeDisabled`, `Enabled`/`Disabled`), world resources (`EKIT_RESOURCE`) with Scheduler `ReadResources`/`WriteResources` dependency & cycle analysis, thread-safe deferred events (`Enqueue`/`FlushEvents`), reactive observers & `ReactiveSystem`, and `World::GetStatistics()`.
 
 - v0.2.0 tests cover bulk entity creation/destruction (`CreateMany`, `DestroyMany`, `CreateWith`, `CreateManyWith`), `AddRange`/`RemoveRange`, low- and high-coverage sparse `ClearComponent`, `TrimExcess`, `WithAny`, `Skip`/`Take`, `Any`/`Empty`/`FirstOrNull`, `CopyEntitiesTo`, `Compile`, `Sum`/`Min`/`Max`/`Reduce`, `SubscribeScoped`, dynamic topological scheduling, `CommandBuffer` (serial, deferred, parallel, error recovery), and a multi-seed reference-model consistency oracle.
@@ -320,7 +486,7 @@ See [v0.2.0 performance comparison](benchmarks/v02_comparison.md) for baseline (
 
 ```powershell
 cmake -S . -B build_test -DEKIT_BUILD_TESTS=ON -DEKIT_BUILD_BOIDS=OFF
-cmake --build build_test --config Release --target ekit_tests ekit_allocation_tests
+cmake --build build_test --config Release --parallel 4 --target ekit_tests ekit_multi_tu_tests ekit_allocation_tests
 ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:10
 ```
 
@@ -328,18 +494,29 @@ ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:1
 
 ```
 include/ekit/
-  core.hpp        exceptions, TypeList, type ids
-  entity.hpp      Entity (generation-based handle)
-  picking.hpp     per-pass mapping from signed 32-bit pixel IDs to full handles
-  component.hpp   EKIT_COMPONENT, Archetype (SoA) + ComponentStorage (sparse set)
-  query.hpp       fluent Query (Where / With / Without / Optional / ForEach / ForEachBatch / ForEachParallel)
-  stream.hpp      ScratchSoa<Ts...> collect-then-batch staging buffer
-  parallel.hpp    reusable ThreadPool + chunked ParallelFor
-  world.hpp       World, component CRUD, bulk creation, named entities, events, C#-style shortcuts
+  version.hpp         library version macros & VersionInfo / GetVersion()
+  config.hpp          EKIT_ASSERT and zero-overhead feature toggles
+  core.hpp            exceptions, TypeList, compile-time type IDs
+  entity.hpp          Entity (strong-typed, generation-based handle)
+  memory.hpp          WorldConfig, TrackingMemoryResource, LinearScratchResource, MemoryStatistics
+  component.hpp       EKIT_COMPONENT / EKIT_TAG / EKIT_ENABLEABLE / EKIT_RESOURCE, Archetype (SoA) & paged ComponentStorage
+  chunk.hpp           opt-in Unity DOTS-style SoA ChunkPool, ChunkArchetype, ChunkView
+  concepts.hpp        C++20 concepts (Component, DenseComponent, SparseComponent, TagComponent, ResourceType, SystemType)
+  diagnostics.hpp     QueryExplainPlan, SchedulerProfile, WorldValidator / ValidationReport
+  parallel.hpp        ThreadPool (nested-safe HelpWait), ITaskExecutor, ParallelOptions, ParallelFor
+  query.hpp           fluent Query (Where / With / WithAny / Without / Optional / Changed / Explain / ForEach / ForEachBatch / ForEachParallel)
+  world.hpp           World, CRUD, bulk creation, tags, resources, change/removal tracking, events, observers, validation
   command_buffer.hpp  CommandBuffer, DeferredEntity, ParallelWriter (chunked arena)
-  system.hpp      system interface + Reads/Writes extraction
-  scheduler.hpp   dependency-graph scheduler + thread pool
-  ekit.hpp        unified entry point
+  picking.hpp         per-pass mapping from signed 32-bit pixel IDs to full Entity handles
+  dynamic_buffer.hpp  DynamicBuffer<T, InlineCap> (SBO per-entity dynamic array)
+  relationship.hpp    Parent, Children, and Hierarchy utilities with cycle prevention
+  prefab.hpp          ComponentTraits, EntityRemap, CloneRegistry, CloneBuilder, PrefabTag
+  reflection.hpp      opt-in ReflectionRegistry, StableTypeId, SchemaVersion, entity inspection
+  snapshot.hpp        BinaryWriter / BinaryReader, ComponentSerializer, WorldSnapshot & DeltaSnapshot
+  system.hpp          SystemGroup tags, system traits, lifecycle hooks, ReactiveSystemAdapter
+  scheduler.hpp       dependency-graph Scheduler, groups, profiling, external executor dispatch
+  stream.hpp          ScratchSoa<Ts...> collect-then-batch staging buffer
+  ekit.hpp            unified single-header entry point
 
 examples/
   basic.cpp       classic system/query simulation
@@ -354,7 +531,13 @@ examples/
 - [x] Event system (`Subscribe` / `Emit`)
 - [x] Archetype chunks (SoA) + stream/batch processing
 - [x] Unit tests + benchmark vs `entt`
-- [ ] CMake package config (`find_package(ekit)`)
+- [x] Zero-size tags, change/removal tracking, enableable components, resources & reactive observers (v0.3.0)
+- [x] SystemGroup phases, explicit ordering, lifecycle hooks, external executors & ParallelOptions (v0.4.0)
+- [x] Custom `std::pmr` allocators, memory telemetry & opt-in SoA Chunk storage (v0.5.0)
+- [x] `DynamicBuffer` (SBO), `Hierarchy` relationships & `Prefab` / `CloneRegistry` instantiation (v0.6.0)
+- [x] Opt-in `ReflectionRegistry` & binary `WorldSnapshot` / `DeltaSnapshot` with migration (v0.7.0)
+- [x] C++20 concepts, `Query::Explain()`, `Scheduler` profiling & `World::Validate()` (v0.8.0)
+- [x] CMake package config (`find_package(ekit CONFIG REQUIRED)`) & cross-platform CI (v1.0.0)
 
 ## License
 

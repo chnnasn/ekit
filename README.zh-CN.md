@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
-**Ekit** 是一个面向游戏引擎、仅包含头文件的 **C++20 ECS**（实体-组件-系统）库。它结合密集原型列存储（SoA）、按类型分页的稀疏集，以及受 C# LINQ 和 Unity DOTS 启发的显式流畅 API，侧重于提高常用 ECS 操作的可读性，并在查询迭代中避免类型擦除和逐实体虚函数调用。
+**Ekit**（`v1.0.0`）是一个面向游戏引擎、仅包含头文件的 **C++20 ECS**（实体-组件-系统）库。它结合密集原型列存储（SoA）、按类型分页的稀疏集，以及受 C# LINQ 和 Unity DOTS 启发的显式流畅 API，侧重于提高常用 ECS 操作的可读性，并在查询迭代中避免类型擦除和逐实体虚函数调用。
 
 [EnTT](https://github.com/skypjack/entt) 是一个成熟、功能丰富的 ECS 库。Ekit 规模较小，覆盖的功能范围也更窄，侧重显式注册和流畅查询。具体选择取决于项目需求。
 
@@ -108,8 +108,8 @@ world.Query<Position, Velocity>()
 
 - **实体（Entity）**：强类型、带世代编号的句柄，可安全处理失效句柄（`Entity::Null`、`IsAlive`，槽位回收时自动递增世代编号）。
 - **组件（Component）** 可通过宏声明或为外部类型特化 `ekit::IsComponent<T>`。`RegisterComponent<T>()` 将平凡可复制类型放入密集原型列；`RegisterSparseComponent<T>()` 使用按类型分页的稀疏存储，也支持持有资源的组件。
-- **世界（World）**：实体 `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`、组件 `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / Edit / ClearComponent / TrimExcess / GetStorageStatistics`、零大小标签（`EKIT_TAG`、`RegisterTag / RegisterSparseTag / AddTag / RemoveTag / HasTag`）、按需变更/删除追踪（`EnableChangeTracking / MarkChanged / DidChange / Removed`）、可启停组件（`EKIT_ENABLEABLE`、`Enable / Disable / SetEnabled / IsEnabled`）、全局资源（`EKIT_RESOURCE`、`RegisterResource / GetResource / TryGetResource / SetResource / RemoveResource`）、`GetStatistics`、命名实体、批量注册和 `ClearAll`。
-- **查询（Query）**：支持 `Where / With / WithAny / WithTag / Without / WithoutTag / Optional / Changed / Enabled / Disabled / IncludeDisabled / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce` 的流畅查询，并具备 O(1) / O(Archetype 数) 快速路径：
+- **世界（World）**：支持通过 `WorldConfig` 配置内存资源、实体 `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`、组件 `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / Edit / ClearComponent / TrimExcess / GetStorageStatistics`、每实体动态缓冲 `DynamicBuffer`（`RegisterBuffer / AddBuffer / GetBuffer`）、零大小标签（`EKIT_TAG`、`RegisterTag / RegisterSparseTag / AddTag / RemoveTag / HasTag`）、按需变更/删除追踪（`EnableChangeTracking / MarkChanged / DidChange / Removed`）、可启停组件（`EKIT_ENABLEABLE`、`Enable / Disable / SetEnabled / IsEnabled`）、全局资源（`EKIT_RESOURCE`、`RegisterResource / GetResource / TryGetResource / SetResource / RemoveResource`）、命名实体（`Create(name) / SetName / GetName / ClearName / FindByName`）、`GetStatistics`、`GetMemoryStatistics`、结构校验（`Validate / ValidateEntity / ValidateStorage<T>`）、批量注册和 `ClearAll`。
+- **查询（Query）**：支持 `Where / With / WithAny / WithTag / Without / WithoutTag / Optional / Changed / Enabled / Disabled / IncludeDisabled / Skip / Take / Compile / Explain / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce` 的流畅查询，并具备 O(1) / O(Archetype 数) 快速路径：
   ```cpp
   world.Query<Position, Velocity>()
        .With<Renderable>()
@@ -123,13 +123,14 @@ world.Query<Position, Velocity>()
        });
   ```
   必需组件以引用传入，可选组件以指针传入（不存在时为 `nullptr`）；`Entity` 句柄是可选参数，存在时必须位于首位。
-- **数据并行查询与线程池（Data-parallel Query & ThreadPool）**：`ekit::ThreadPool` 配合
-  `Query::ForEachParallel(pool, fn)` 把最小存储切分成多个分块并发执行（动态原子取块，负载均衡）。
+- **数据并行查询与线程池（Data-parallel Query & ThreadPool）**：`ekit::ThreadPool`（支持防嵌套死锁的 `HelpWait` / `TryRunOne`）配合
+  `Query::ForEachParallel(pool, fn[, options])` 把最小存储切分成多个分块并发执行。可通过 `ekit::ParallelOptions` 配置调度策略（`ParallelScheduleMode::Auto`、`FixedBatch` 或 `Deterministic`，以及 `min_batch_size` / `max_batch_size`）。
   回调只允许读写“当前实体自己的组件”：
   ```cpp
   ekit::ThreadPool pool(0);                 // 0 == 硬件并发数
+  ekit::ParallelOptions opts{.min_batch_size = 64, .mode = ekit::ParallelScheduleMode::Deterministic};
   world.Query<Position, Velocity>()
-       .ForEachParallel(pool, [](Position& p, Velocity& v) { p.x += v.vx; });
+       .ForEachParallel(pool, [](Position& p, Velocity& v) { p.x += v.vx; }, opts);
   ```
 - **系统与调度器（System & Scheduler）**：系统声明 `Reads` / `Writes` 以及可选的 `ReadResources` / `WriteResources`；调度器构建统一的组件+资源依赖 DAG，并通过内部线程池并行执行相互独立的系统；支持通过 `Scheduler::AddReactiveSystem` 注册声明 `Observe` 与 `OnAdded / OnChanged / OnRemoved` 的响应式系统：
   ```cpp
@@ -148,6 +149,8 @@ world.Query<Position, Velocity>()
   系统至少声明 `Reads` 或 `Writes` 之一。不访问组件的系统可声明 `using Reads = ekit::TypeList<>`。
   默认按数据依赖执行，生产者先于消费者。两个系统都更新同一组件时，在其他依赖允许的情况下按注册顺序串行执行。
   矛盾的数据流会抛出异常。若需要按注册顺序处理所有读写冲突，使用 `Scheduler(4, ScheduleOrder::Registration)`。
+
+  > **跨分组读 -> 清理说明：** 在默认的 `ScheduleOrder::Dependency` 模式下，组件/资源的写者会对每个读者添加硬数据流边（`writer -> reader`）。如果较早的 `SystemGroup`（如 `SimulationGroup`）读取组件 `C`，而较晚的分组（如 `CleanupGroup`）写入或清理 `C`，则分组边界边（`SimulationGroup -> CleanupGroup`）与数据流边（`CleanupGroup -> SimulationGroup`）会构成矛盾环并抛出可定位的环诊断。对于跨分组的“先读后清理”管线，请使用 `ScheduleOrder::Registration` 构造调度器，使冲突边作为软边遵循硬分组边界。
 - **事件与响应式观察者（Event & Observer）**：支持 `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)`（RAII）/ `world.Emit<T>(args...)`（侵入式空闲链表无分配退订）、线程安全延迟事件 `Enqueue<T>` / `FlushEvents<T>`，以及自动去重的 `world.Observe<T>().OnAdd().OnUpdate().OnRemove()`：
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };
@@ -167,6 +170,147 @@ world.Query<Position, Velocity>()
 
 并发系统应各自创建查询对象。不同查询共享 World 的查询计划，每个对象维护自己的绑定和谓词。
 通过 const World 查询时，组件引用和可选组件指针均为只读。
+
+### 调度器分组、生命周期与外部执行器（v0.4.0）
+
+通过显式阶段分组（`InitializationGroup`、`SimulationGroup`、`LateUpdateGroup`、`PresentationGroup`、`CleanupGroup` 或自定义标签结构体）组织系统，使用 `UpdateBefore` / `UpdateAfter` 约束细粒度顺序、用 `RequireForUpdate` 跳过空更新、挂载可选的 `OnCreate` / `OnStart` / `OnStop` / `OnDestroy` 钩子（`Initialize` / `Stop` / `Shutdown`），并接入外部 `ThreadPool` 或 `ITaskExecutor`：
+
+```cpp
+struct PhysicsSystem {
+    using UpdateInGroup = ekit::SimulationGroup;
+    using Reads  = ekit::TypeList<Velocity>;
+    using Writes = ekit::TypeList<Position>;
+    using RequireForUpdate = ekit::TypeList<Position, Velocity>;
+
+    void OnCreate(ekit::World&) {}
+    void OnStart(ekit::World&) {}
+    void Execute(ekit::World& world) {
+        world.ForEach<Position, Velocity>([](Position& p, const Velocity& v) { p.x += v.vx; });
+    }
+    void OnStop(ekit::World&) {}
+    void OnDestroy(ekit::World&) {}
+};
+
+struct CameraFollowSystem {
+    using UpdateInGroup = ekit::LateUpdateGroup;
+    using UpdateAfter   = ekit::TypeList<PhysicsSystem>;
+    using Reads         = ekit::TypeList<Position>;
+    void Execute(ekit::World&) { /* ... */ }
+};
+
+ekit::ThreadPool shared_pool(4);
+ekit::Scheduler scheduler(shared_pool); // 也支持 Scheduler(my_task_executor) 或 scheduler.SetExecutor(...)
+scheduler.AddGroup<ekit::InitializationGroup>()
+         .AddGroup<ekit::SimulationGroup>()
+         .AddGroup<ekit::LateUpdateGroup>()
+         .AddGroup<ekit::PresentationGroup>()
+         .AddGroup<ekit::CleanupGroup>()
+         .AddSystem(PhysicsSystem{})
+         .AddSystem(CameraFollowSystem{});
+
+scheduler.Initialize(world);
+scheduler.Run(world);
+scheduler.Stop(world);
+scheduler.Shutdown(world);
+```
+
+### 自定义分配器与 SoA 分块存储（v0.5.0）
+
+通过 `WorldConfig` 传入自定义 `std::pmr::memory_resource`（内置 `TrackingMemoryResource` 与 `LinearScratchResource`），并通过 `World::GetMemoryStatistics()` 查看分类内存统计；按需启用 Unity DOTS 风格的定长 SoA `ChunkPool` + `ChunkArchetype`（支持 8/16/32/64 KiB 预设、超对齐列与超大组件独立块）及 Chunk 级变更跳过：
+
+```cpp
+ekit::TrackingMemoryResource tracker;
+ekit::WorldConfig cfg;
+cfg.memory_resource = &tracker;
+ekit::World world(cfg);
+auto mem = world.GetMemoryStatistics();
+
+// 按需启用 SoA Chunk 存储
+ekit::ChunkPool pool(&tracker);
+ekit::ChunkArchetype chunks({
+    {world.RegisterComponent<Position>(), sizeof(Position), alignof(Position)},
+    {world.RegisterComponent<Velocity>(), sizeof(Velocity), alignof(Velocity)},
+}, ekit::kDefaultChunkSizeBytes, &pool);
+
+chunks.ForEachChunk([](ekit::ChunkView& chunk) {
+    auto pos = chunk.ColumnSpan<Position>();
+    auto vel = chunk.ColumnSpan<Velocity>();
+    for (std::size_t i = 0; i < chunk.Count(); ++i) pos[i].x += vel[i].vx;
+});
+// 基于列版本号跳过未变更的 Chunk：
+chunks.ForEachChunkChangedSince(0, last_version, [](ekit::ChunkView& chunk) { /* ... */ });
+```
+
+### DynamicBuffer、场景层级与预制体（v0.6.0）
+
+- **DynamicBuffer**：`DynamicBuffer<T, InlineCap = 8>` 内置小缓冲优化（SBO，不超过 `InlineCap` 时零堆分配），超出后平滑迁移到堆；完整支持非平凡类型、超对齐类型与仅可移动类型。
+- **层级关系（Hierarchy）**：基于显式 `Parent` / `Children` 稀疏组件，提供 `Hierarchy::RegisterHierarchy`、`SetParent`、`GetParent`、`ForEachChild`、`ForEachDescendant`、`DestroyHierarchy` 与 `ValidateHierarchy`，内置环检测与异常回滚。
+- **预制体与克隆（Prefab）**：通过 `ComponentTraits<T>`（`ClonePolicy::Copy` / `DeepCopy` / `Shared` / `Reinitialize` / `Skip` / `RemapEntity`）、`CloneRegistry`、`CloneBuilder`、`PrefabTag`、`CreatePrefab`、`Instantiate` 与 `InstantiateMany` 实现带 `EntityRemap` 的层级实例化。
+
+```cpp
+struct Waypoint { float x, y; };
+world.RegisterBuffer<Waypoint, 4>();
+auto unit = world.Create("unit");
+auto& path = world.AddBuffer<Waypoint, 4>(unit);
+path.Add({1.f, 0.f});
+
+ekit::Hierarchy::RegisterHierarchy(world);
+auto squad = ekit::CreatePrefab(world, "squad_prefab");
+auto member = world.Create();
+ekit::Hierarchy::SetParent(world, member, squad);
+
+ekit::CloneRegistry cloner;
+cloner.RegisterCloneables<Position, Velocity>();
+auto instances = cloner.InstantiateMany(world, squad, 16); // 自动移除 PrefabTag、重建层级并重映射实体引用
+```
+
+### 运行时反射与二进制快照（v0.7.0）
+
+按需注册零开销运行时反射（`ReflectionRegistry`）用于编辑器检查器，以及显式字节序的二进制快照（`SnapshotManager`）用于存档、回滚或网络同步：
+
+```cpp
+ekit::ReflectionRegistry reflection;
+reflection.Reflect<Position>("game.Position")
+          .StableId(ekit::HashStableTypeName("game.Position"))
+          .SchemaVersion(1)
+          .Field("x", &Position::x).Range(-1000.0, 1000.0).Tooltip("世界 X 坐标")
+          .Field("y", &Position::y).ReadOnly(false);
+
+// 可变检查：回调返回 true 时自动触发 World::MarkChanged（若已启用变更追踪）
+reflection.InspectEntityMutable(world, unit, [](const ekit::ReflectedTypeInfo& info, void* data) {
+    (void)info; (void)data;
+    return false;
+});
+
+ekit::SnapshotManager snapshots;
+snapshots.RegisterSerializable<Position>(reflection); // 或显式传入 StableTypeId 与 SchemaVersion
+
+ekit::WorldSnapshot full = snapshots.CaptureSnapshot(world);
+std::vector<std::byte> wire = full.ToBytes();          // 含 FNV-1a 校验和与小端头
+auto restored_snap = ekit::WorldSnapshot::FromBytes(wire);
+auto entity_map = snapshots.RestoreSnapshot(target_world, restored_snap); // 阶段一干跑校验，强异常安全
+
+// 基于变更/删除追踪的增量快照同步
+auto delta = snapshots.CaptureDelta(world, full.header.world_change_version);
+snapshots.ApplyDelta(target_world, delta, entity_map);
+```
+
+### 诊断、C++20 概念与版本控制（v0.8.0–v1.0.0）
+
+- **版本与编译开关**：`version.hpp`（`EKIT_VERSION_MAJOR/MINOR/PATCH/STRING`、`ekit::GetVersion()`）与 `config.hpp`（`EKIT_ASSERT`，零开销开关 `EKIT_ENABLE_ASSERTS`、`EKIT_ENABLE_PROFILING`、`EKIT_ENABLE_VALIDATION`）。
+- **C++20 概念**（`concepts.hpp`）：`ekit::Component`、`ekit::DenseComponent`、`ekit::SparseComponent`、`ekit::TagComponent`、`ekit::EnableableComponent`、`ekit::ResourceType`、`ekit::SystemType`。
+- **查询计划、性能分析与结构校验**（`diagnostics.hpp`）：
+  ```cpp
+  auto plan = world.Query<Position, Velocity>().Without<Disabled>().Explain();
+  std::cout << plan.Format();
+
+  scheduler.EnableProfiling(true);
+  scheduler.Run(world);
+  std::cout << scheduler.GetProfile().FormatTable();
+
+  auto report = world.Validate(); // 或 ValidateEntity(e) / ValidateStorage<Position>()
+  EKIT_ASSERT(report.ok, report.Format().c_str());
+  ```
 
 ## 场景接入
 
@@ -231,18 +375,35 @@ for (auto e : world.Query<Position>().Without<Velocity>().ToEntities()) {
 仅头文件模式下，不同 DLL 或共享对象可能各自分配组件、事件和 World ID。请在同一模块中注册和操作同一个
 World，跨模块传输的数据使用应用层定义的标识。
 
-仅包含头文件、零运行时依赖：
+仅包含头文件、零运行时依赖（`v1.0.0`）：
 
-- **CMake**
+- **CMake（`find_package`）**
+  ```cmake
+  # 安装一次 ekit：
+  #   cmake -S ekit -B ekit/build -DEKIT_INSTALL=ON -DCMAKE_INSTALL_PREFIX=/path/to/prefix
+  #   cmake --install ekit/build
+  find_package(ekit CONFIG REQUIRED)
+  target_link_libraries(app PRIVATE ekit::ekit)
+  ```
+- **CMake（`add_subdirectory`）**
   ```cmake
   add_subdirectory(ekit)
   target_link_libraries(app PRIVATE ekit::ekit)
   ```
 - **手动**：将 `include/` 加入包含路径，然后 `#include <ekit/ekit.hpp>`。
 
-需要 C++20（MSVC 19.29+、GCC 11+、Clang 14+）。
+需要 C++20（MSVC 19.29+、GCC 11+、Clang 14+、AppleClang 14+）。
 
-通过 `add_subdirectory` 接入时，测试和示例默认关闭。可按需启用 `EKIT_BUILD_TESTS`、`EKIT_BUILD_EXAMPLES` 或 `EKIT_BUILD_BOIDS` 来构建相应目标。
+通过 `add_subdirectory` 接入时，测试和示例默认关闭。可用的 CMake 选项如下：
+
+| 选项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `EKIT_INSTALL` | `ON`（独立构建） | 生成安装规则与 `ekitConfig.cmake` 包导出 |
+| `EKIT_ENABLE_ASSERTS` | `AUTO` | 运行时断言（`AUTO` = Debug 开 / Release 关、`ON`、`OFF`） |
+| `EKIT_ENABLE_PROFILING` | `OFF` | 定义 `EKIT_ENABLE_PROFILING=1` 以启用性能分析宏 |
+| `EKIT_ENABLE_VALIDATION` | `OFF` | 定义 `EKIT_ENABLE_VALIDATION=1` 以启用额外结构校验 |
+| `EKIT_ENABLE_SANITIZERS` | `OFF` | 在 GCC/Clang 测试目标上启用 ASan + UBSan |
+| `EKIT_BUILD_TESTS` / `EKIT_BUILD_EXAMPLES` / `EKIT_BUILD_BOIDS` | `${EKIT_STANDALONE}` | 构建测试套件、示例或 Boids 案例 |
 
 ## 案例：Boids
 
@@ -282,6 +443,11 @@ powershell -ExecutionPolicy Bypass -File examples/boids/render.ps1 -Fps 30   # -
 
 两个 Release 测试程序各连续通过 10 次。常规套件含 112 个用例，单次执行通过 628,968 项检查（含 3 组随机种子共 105,000 次随机操作一致性验证）。分配失败套件含 4 个用例，单次执行通过 167 项检查。
 
+- v0.8.0–v1.0.0 测试覆盖 C++20 概念（`concepts.hpp`）、`Query::Explain()`、`Scheduler::EnableProfiling()` / `GetProfile()`、`World::Validate()` / `ValidateEntity()` / `ValidateStorage<T>()`、`World::ClearName()`、端到端引擎集成（`tests/v09_engine_integration.cpp`）、多编译单元 ODR 链接测试（`ekit_multi_tu_tests`）及编译期失败诊断测试。跨平台 CI 覆盖 Windows（MSVC Debug/Release、clang-cl Release）、Linux（GCC Debug、GCC/Clang Release + ASan/UBSan）与 macOS（AppleClang Release）。
+- v0.7.0 测试覆盖 `ReflectionRegistry`（`Reflect<T>`、`Field`/`Range`/`ReadOnly`/`Tooltip`、`InspectEntity`、`InspectEntityMutable` 自动变更标记）、显式字节序 `BinaryWriter`/`BinaryReader`、`WorldSnapshot` 与 `DeltaSnapshot`（`ToBytes`/`FromBytes`、FNV-1a 校验和）、Schema 迁移、实体重映射与损坏数据拦截（`tests/v07_features.cpp`）。
+- v0.6.0 测试覆盖 `DynamicBuffer<T, InlineCap>`（SBO、堆迁移、仅可移动/超对齐类型）、`Hierarchy`（`SetParent`、防环、`ForEachChild`/`ForEachDescendant`、`DestroyHierarchy`、`ValidateHierarchy`），以及 `CloneRegistry`/`CloneBuilder`/`PrefabTag`/`InstantiateMany`（`tests/v06_features.cpp`）。
+- v0.5.0 测试覆盖 `WorldConfig`、`TrackingMemoryResource`、`LinearScratchResource`、`World::GetMemoryStatistics()`，以及 `ChunkPool`/`ChunkArchetype`（`ForEachChunk`、`ForEachChunkChangedSince`、超对齐与超大组件）（`tests/v05_chunk_memory.cpp`）。
+- v0.4.0 测试覆盖 `SystemGroup` 分组、`UpdateBefore`/`UpdateAfter`、可定位环诊断、`OnCreate`/`OnStart`/`OnStop`/`OnDestroy` 生命周期钩子、`RequireForUpdate`、外部 `ThreadPool`/`ITaskExecutor` 调度、防嵌套死锁 `HelpWait` 与 `ParallelOptions`（`tests/v04_features.cpp`）。
 - v0.3.0 测试覆盖零大小密集/稀疏标签（`EKIT_TAG`、`WithTag`/`WithoutTag`）、按需变更与删除追踪（`EnableChangeTracking`、`Edit<T>`、`Changed<T>`、`Removed<T>`）、可启停组件（`EKIT_ENABLEABLE`、`IncludeDisabled`、`Enabled`/`Disabled`）、全局资源（`EKIT_RESOURCE`）与调度器 `ReadResources`/`WriteResources` 依赖及环检测、线程安全延迟事件（`Enqueue`/`FlushEvents`）、响应式观察者与 `ReactiveSystem`，以及 `World::GetStatistics()`。
 
 - v0.2.0 测试覆盖批量实体创建/销毁（`CreateMany`、`DestroyMany`、`CreateWith`、`CreateManyWith`）、`AddRange`/`RemoveRange`、低/高覆盖率稀疏 `ClearComponent`、`TrimExcess`、`WithAny`、`Skip`/`Take`、`Any`/`Empty`/`FirstOrNull`、`CopyEntitiesTo`、`Compile`、`Sum`/`Min`/`Max`/`Reduce`、`SubscribeScoped`、动态拓扑调度、`CommandBuffer`（串行/延迟实体/并行/异常恢复）及参考模型随机一致性校验。
@@ -294,7 +460,7 @@ powershell -ExecutionPolicy Bypass -File examples/boids/render.ps1 -Fps 30   # -
 
 ```powershell
 cmake -S . -B build_test -DEKIT_BUILD_TESTS=ON -DEKIT_BUILD_BOIDS=OFF
-cmake --build build_test --config Release --target ekit_tests ekit_allocation_tests
+cmake --build build_test --config Release --parallel 4 --target ekit_tests ekit_multi_tu_tests ekit_allocation_tests
 ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:10
 ```
 
@@ -302,18 +468,29 @@ ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:1
 
 ```
 include/ekit/
-  core.hpp        异常、TypeList、类型 ID
-  entity.hpp      Entity（带世代编号的句柄）
-  picking.hpp     按绘制批次映射 32 位拾取 ID 到完整实体句柄
-  component.hpp   EKIT_COMPONENT、Archetype（SoA）+ ComponentStorage（稀疏集）
-  query.hpp       流畅 Query（Where / With / Without / Optional / ForEach / ForEachBatch / ForEachParallel）
-  stream.hpp      ScratchSoa<Ts...> 收集后批处理暂存缓冲
-  parallel.hpp    可复用 ThreadPool + 分块 ParallelFor
-  world.hpp       World、组件 CRUD、批量创建、命名实体、事件、C# 风格快捷方法
+  version.hpp         库版本宏与 VersionInfo / GetVersion()
+  config.hpp          EKIT_ASSERT 与零开销特性开关
+  core.hpp            异常、TypeList、编译期类型 ID
+  entity.hpp          Entity（强类型、带世代编号的句柄）
+  memory.hpp          WorldConfig、TrackingMemoryResource、LinearScratchResource、MemoryStatistics
+  component.hpp       EKIT_COMPONENT / EKIT_TAG / EKIT_ENABLEABLE / EKIT_RESOURCE、Archetype（SoA）与分页 ComponentStorage
+  chunk.hpp           按需启用的 Unity DOTS 风格 SoA ChunkPool、ChunkArchetype、ChunkView
+  concepts.hpp        C++20 概念（Component、DenseComponent、SparseComponent、TagComponent、ResourceType、SystemType）
+  diagnostics.hpp     QueryExplainPlan、SchedulerProfile、WorldValidator / ValidationReport
+  parallel.hpp        ThreadPool（支持防嵌套死锁 HelpWait）、ITaskExecutor、ParallelOptions、ParallelFor
+  query.hpp           流畅 Query（Where / With / WithAny / Without / Optional / Changed / Explain / ForEach / ForEachBatch / ForEachParallel）
+  world.hpp           World、组件 CRUD、批量创建、标签、资源、变更/删除追踪、事件、观察者、校验
   command_buffer.hpp  CommandBuffer、DeferredEntity、ParallelWriter（分块 Arena）
-  system.hpp      系统接口 + Reads/Writes 提取
-  scheduler.hpp   依赖图调度器 + 线程池
-  ekit.hpp        统一入口
+  picking.hpp         按绘制批次映射 32 位拾取 ID 到完整实体句柄
+  dynamic_buffer.hpp  DynamicBuffer<T, InlineCap>（支持 SBO 的每实体动态数组）
+  relationship.hpp    Parent、Children 与防环场景层级工具 Hierarchy
+  prefab.hpp          ComponentTraits、EntityRemap、CloneRegistry、CloneBuilder、PrefabTag
+  reflection.hpp      按需 ReflectionRegistry、StableTypeId、SchemaVersion、实体检查
+  snapshot.hpp        BinaryWriter / BinaryReader、ComponentSerializer、WorldSnapshot 与 DeltaSnapshot
+  system.hpp          SystemGroup 标签、系统特征提取、生命周期钩子、ReactiveSystemAdapter
+  scheduler.hpp       依赖图调度器、分组、性能分析与外部执行器派发
+  stream.hpp          ScratchSoa<Ts...> 收集后批处理暂存缓冲
+  ekit.hpp            单头文件统一入口
 
 examples/
   basic.cpp       经典系统/查询模拟
@@ -328,7 +505,13 @@ examples/
 - [x] 事件系统（`Subscribe` / `Emit`）
 - [x] Archetype 分块（SoA）+ 流处理/批处理
 - [x] 单元测试 + 与 `entt` 对比基准
-- [ ] CMake 包配置（`find_package(ekit)`）
+- [x] 零大小标签、变更/删除追踪、可启停组件、全局资源与响应式观察者（v0.3.0）
+- [x] SystemGroup 分组、显式排序、生命周期钩子、外部执行器与 ParallelOptions（v0.4.0）
+- [x] 自定义 `std::pmr` 分配器、内存统计与按需 SoA 分块存储（v0.5.0）
+- [x] `DynamicBuffer`（SBO）、`Hierarchy` 层级关系与 `Prefab` / `CloneRegistry` 实例化（v0.6.0）
+- [x] 按需 `ReflectionRegistry` 与支持迁移的二进制 `WorldSnapshot` / `DeltaSnapshot`（v0.7.0）
+- [x] C++20 概念、`Query::Explain()`、`Scheduler` 性能分析与 `World::Validate()`（v0.8.0）
+- [x] CMake 包配置（`find_package(ekit CONFIG REQUIRED)`）与跨平台 CI（v1.0.0）
 
 ## 许可证
 
