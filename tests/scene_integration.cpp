@@ -1,6 +1,7 @@
 #include <ekit/ekit.hpp>
 #include "test_framework.hpp"
 
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -126,6 +127,60 @@ TEST(signal_disconnect_reentrancy_and_exceptions) {
     }
     CHECK(!late.IsValid());
     late.Unsubscribe();
+}
+
+TEST(query_guards_allow_writes_and_snapshot_edits) {
+    World world;
+    world.RegisterComponents<Transform, Hidden>();
+    world.RegisterSparseComponent<Name>();
+    for (int i = 0; i < 8; ++i) world.Add<Transform>(world.Create(), i);
+    world.ForEach<Transform>([&](Entity e, Transform& t) {
+        CHECK(world.Count<Transform>() == 8);
+        CHECK_THROWS_AS(world.Create(), EkitException);
+        CHECK_THROWS_AS(world.Add<Name>(e, "x"), EkitException);
+        CHECK_THROWS_AS(world.Set<Hidden>(e), EkitException);
+        CHECK_THROWS_AS(world.Destroy(e), EkitException);
+        CHECK_THROWS_AS(world.ClearAll(), EkitException);
+        CHECK_THROWS_AS(world.ClearComponent<Transform>(), EkitException);
+        CHECK_THROWS_AS(world.ReserveArchetype<Transform>(500), EkitException);
+        world.Set<Transform>(e, t.x + 1);
+        world.Patch<Transform>(e, [](Transform& v) { ++v.x; });
+    });
+    CHECK_THROWS_AS(world.ForEachBatch<Transform>([&](Transform*, std::size_t) {
+        world.Create();
+    }), EkitException);
+    CHECK_THROWS_AS(world.ForEachEntity([&](Entity e) { world.Destroy(e); }), EkitException);
+    auto selected = std::as_const(world).Query<Transform>().Without<Hidden>()
+        .Where([](const Transform& t) { return t.x % 2 == 0; }).ToEntities();
+    CHECK(selected.size() == 4);
+    for (auto e : selected) world.Destroy(e);
+    CHECK(world.Count<Transform>() == 4);
+    auto replacement = world.Create();
+    CHECK(!world.IsAlive(selected.back()) && replacement != selected.back());
+    CHECK_THROWS_AS(world.Patch<Transform>(selected.back(), [](Transform&) {}), EkitException);
+}
+
+TEST(parallel_iteration_rejects_structural_changes) {
+    World world;
+    world.RegisterSparseComponent<Transform>();
+    ekit::ThreadPool pool(3);
+    for (int i = 0; i < 2048; ++i) world.Add<Transform>(world.Create(), i);
+    std::atomic<int> blocked = 0, updates = 0;
+    world.OnUpdate<Transform>([&](Entity) { ++updates; });
+    world.ForEachParallel<Transform>(pool, [&](Entity e, Transform&) {
+        try { world.Remove<Transform>(e); }
+        catch (const EkitException&) { ++blocked; }
+        world.Patch<Transform>(e, [](Transform& t) { ++t.x; });
+    });
+    CHECK(blocked == 2048 && updates == 2048);
+    world.ClearAll();
+    CHECK(world.Count<Transform>() == 0);
+    world.RegisterComponent<Hidden>();
+    world.Add<Hidden>(world.Create());
+    CHECK_THROWS_AS(world.ForEachBatchParallel<Hidden>(pool, [&](Hidden*, std::size_t) {
+        world.ClearAll();
+    }), EkitException);
+    world.ClearAll();
 }
 
 struct Body {

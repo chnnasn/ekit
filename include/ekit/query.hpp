@@ -359,6 +359,7 @@ public:
                       "silently drop them. Filter inside the batch callback, or use ForEach / "
                       "ForEachParallel for per-entity filtering.");
         detail::CheckBatchSize(batch_size);
+        typename WorldT::VisitGuard guard(*world_);
         RequireAllDense();
         Prepare();
 
@@ -384,6 +385,7 @@ public:
                       "would silently drop them. Filter inside the batch callback, or use "
                       "ForEachParallel for per-entity filtering.");
         detail::CheckBatchSize(batch_size);
+        typename WorldT::VisitGuard guard(*world_);
         RequireAllDense();
         Prepare();
 
@@ -409,6 +411,17 @@ public:
         std::size_t count = 0;
         Execute(nullptr, [&](Entity, const auto&, const auto&) { ++count; });
         return count;
+    }
+
+    // Collect handles, never references. Structural edits are safe after the
+    // traversal returns. Check IsAlive if an earlier edit can destroy a match.
+    std::vector<Entity> ToEntities() const {
+        std::vector<Entity> result;
+        if constexpr (std::is_same_v<PredicateT, detail::EmptyPredicate>) {
+            result.reserve(CandidateCount());
+        }
+        Execute(nullptr, [&](Entity e, const auto&, const auto&) { result.push_back(e); });
+        return result;
     }
 
 private:
@@ -539,6 +552,7 @@ private:
 
     template<typename Visitor>
     void Execute(ThreadPool* pool, Visitor&& visit) const {
+        typename WorldT::VisitGuard guard(*world_);
         Prepare();
         auto run = [&](std::size_t count, auto&& body) {
             if (pool) {

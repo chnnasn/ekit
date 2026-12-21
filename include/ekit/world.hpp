@@ -250,6 +250,9 @@ private:
 // ---------------------------------------------------------------------------
 
 class World {
+    template<typename, typename, typename, typename, typename>
+    friend class Query;
+
     // One guard per traversal, including its parallel work and nested queries.
     // Structural writes still require external synchronization between threads.
     class VisitGuard {
@@ -471,6 +474,7 @@ public:
 
     template<typename F>
     void ForEachEntity(F&& f) const {
+        VisitGuard guard(*this);
         for (std::size_t i = 1; i < entities_.size(); ++i) {
             if (alive_[i] != 0) {
                 f(entities_[i]);
