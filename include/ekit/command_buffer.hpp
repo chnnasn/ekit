@@ -354,6 +354,42 @@ class CommandBuffer {
         }
     };
 
+    template<typename T>
+    struct ExecAddTag {
+        static void Run(World& world, std::vector<Entity>& resolved, std::uint32_t epoch, void* raw) {
+            auto* p = static_cast<RemovePayload<T>*>(raw);
+            Entity e = ResolveTarget(p->target, resolved, epoch);
+            if (!world.IsAlive(e)) return;
+            world.template AddTag<T>(e);
+        }
+    };
+
+    template<typename T>
+    struct ExecRemoveTag {
+        static void Run(World& world, std::vector<Entity>& resolved, std::uint32_t epoch, void* raw) {
+            auto* p = static_cast<RemovePayload<T>*>(raw);
+            Entity e = ResolveTarget(p->target, resolved, epoch);
+            if (!world.IsAlive(e)) return;
+            world.template RemoveTag<T>(e);
+        }
+    };
+
+    template<typename T>
+    struct SetEnabledPayload {
+        Target target;
+        bool enabled;
+    };
+    template<typename T>
+    struct ExecSetEnabled {
+        static void Run(World& world, std::vector<Entity>& resolved, std::uint32_t epoch, void* raw) {
+            auto* p = static_cast<SetEnabledPayload<T>*>(raw);
+            Entity e = ResolveTarget(p->target, resolved, epoch);
+            if (!world.IsAlive(e)) return;
+            if (!world.template Has<T>(e)) return;
+            world.template SetEnabled<T>(e, p->enabled);
+        }
+    };
+
     // ---- Unified recording helpers ----------------------------------------
 
     DeferredEntity RecordCreate(CommandStream& stream, std::uint64_t sort_key,
@@ -412,6 +448,27 @@ class CommandBuffer {
         using Fn = std::decay_t<F>;
         PushCommand<PatchPayload<T, Fn>, ExecPatch<T, Fn>>(stream, sort_key, target,
                                                            std::forward<F>(fn));
+    }
+
+    template<typename T>
+    void RecordAddTag(CommandStream& stream, std::uint64_t sort_key, Target target) {
+        static_assert(IsTag<T>::value,
+                      "ekit: CommandBuffer::AddTag requires a type declared with EKIT_TAG(T).");
+        PushCommand<RemovePayload<T>, ExecAddTag<T>>(stream, sort_key, target);
+    }
+
+    template<typename T>
+    void RecordRemoveTag(CommandStream& stream, std::uint64_t sort_key, Target target) {
+        static_assert(IsTag<T>::value,
+                      "ekit: CommandBuffer::RemoveTag requires a type declared with EKIT_TAG(T).");
+        PushCommand<RemovePayload<T>, ExecRemoveTag<T>>(stream, sort_key, target);
+    }
+
+    template<typename T>
+    void RecordSetEnabled(CommandStream& stream, std::uint64_t sort_key, Target target, bool enabled) {
+        static_assert(IsEnableable<T>::value,
+                      "ekit: CommandBuffer::SetEnabled requires a component marked with EKIT_ENABLEABLE().");
+        PushCommand<SetEnabledPayload<T>, ExecSetEnabled<T>>(stream, sort_key, target, enabled);
     }
 
     CommandStream* GetOrCreateParallelStream(std::thread::id tid) {
@@ -518,6 +575,37 @@ public:
                                                 std::forward<F>(fn));
             }
 
+            template<typename T>
+            void AddTag(Entity e) const {
+                writer_.buffer_->RecordAddTag<T>(writer_.AcquireStream(), sort_key_, Target::From(e));
+            }
+            template<typename T>
+            void AddTag(DeferredEntity e) const {
+                writer_.buffer_->RecordAddTag<T>(writer_.AcquireStream(), sort_key_, Target::From(e));
+            }
+
+            template<typename T>
+            void RemoveTag(Entity e) const {
+                writer_.buffer_->RecordRemoveTag<T>(writer_.AcquireStream(), sort_key_, Target::From(e));
+            }
+            template<typename T>
+            void RemoveTag(DeferredEntity e) const {
+                writer_.buffer_->RecordRemoveTag<T>(writer_.AcquireStream(), sort_key_, Target::From(e));
+            }
+
+            template<typename T>
+            void SetEnabled(Entity e, bool enabled) const {
+                writer_.buffer_->RecordSetEnabled<T>(writer_.AcquireStream(), sort_key_, Target::From(e), enabled);
+            }
+            template<typename T>
+            void SetEnabled(DeferredEntity e, bool enabled) const {
+                writer_.buffer_->RecordSetEnabled<T>(writer_.AcquireStream(), sort_key_, Target::From(e), enabled);
+            }
+            template<typename T> void Enable(Entity e) const { SetEnabled<T>(e, true); }
+            template<typename T> void Enable(DeferredEntity e) const { SetEnabled<T>(e, true); }
+            template<typename T> void Disable(Entity e) const { SetEnabled<T>(e, false); }
+            template<typename T> void Disable(DeferredEntity e) const { SetEnabled<T>(e, false); }
+
         private:
             friend class ParallelWriter;
             KeyedWriter(const ParallelWriter& writer, std::uint64_t sort_key) noexcept
@@ -614,6 +702,37 @@ public:
             buffer_->RecordPatch<T>(AcquireStream(), e.sort_key_, Target::From(e),
                                     std::forward<F>(fn));
         }
+
+        template<typename T>
+        void AddTag(Entity e) const {
+            buffer_->RecordAddTag<T>(AcquireStream(), e.RawValue(), Target::From(e));
+        }
+        template<typename T>
+        void AddTag(DeferredEntity e) const {
+            buffer_->RecordAddTag<T>(AcquireStream(), e.sort_key_, Target::From(e));
+        }
+
+        template<typename T>
+        void RemoveTag(Entity e) const {
+            buffer_->RecordRemoveTag<T>(AcquireStream(), e.RawValue(), Target::From(e));
+        }
+        template<typename T>
+        void RemoveTag(DeferredEntity e) const {
+            buffer_->RecordRemoveTag<T>(AcquireStream(), e.sort_key_, Target::From(e));
+        }
+
+        template<typename T>
+        void SetEnabled(Entity e, bool enabled) const {
+            buffer_->RecordSetEnabled<T>(AcquireStream(), e.RawValue(), Target::From(e), enabled);
+        }
+        template<typename T>
+        void SetEnabled(DeferredEntity e, bool enabled) const {
+            buffer_->RecordSetEnabled<T>(AcquireStream(), e.sort_key_, Target::From(e), enabled);
+        }
+        template<typename T> void Enable(Entity e) const { SetEnabled<T>(e, true); }
+        template<typename T> void Enable(DeferredEntity e) const { SetEnabled<T>(e, true); }
+        template<typename T> void Disable(Entity e) const { SetEnabled<T>(e, false); }
+        template<typename T> void Disable(DeferredEntity e) const { SetEnabled<T>(e, false); }
 
     private:
         friend class CommandBuffer;
@@ -731,6 +850,37 @@ public:
     void Patch(DeferredEntity e, F&& fn) {
         RecordPatch<T>(serial_stream_, 0, Target::From(e), std::forward<F>(fn));
     }
+
+    template<typename T>
+    void AddTag(Entity e) {
+        RecordAddTag<T>(serial_stream_, 0, Target::From(e));
+    }
+    template<typename T>
+    void AddTag(DeferredEntity e) {
+        RecordAddTag<T>(serial_stream_, 0, Target::From(e));
+    }
+
+    template<typename T>
+    void RemoveTag(Entity e) {
+        RecordRemoveTag<T>(serial_stream_, 0, Target::From(e));
+    }
+    template<typename T>
+    void RemoveTag(DeferredEntity e) {
+        RecordRemoveTag<T>(serial_stream_, 0, Target::From(e));
+    }
+
+    template<typename T>
+    void SetEnabled(Entity e, bool enabled) {
+        RecordSetEnabled<T>(serial_stream_, 0, Target::From(e), enabled);
+    }
+    template<typename T>
+    void SetEnabled(DeferredEntity e, bool enabled) {
+        RecordSetEnabled<T>(serial_stream_, 0, Target::From(e), enabled);
+    }
+    template<typename T> void Enable(Entity e) { SetEnabled<T>(e, true); }
+    template<typename T> void Enable(DeferredEntity e) { SetEnabled<T>(e, true); }
+    template<typename T> void Disable(Entity e) { SetEnabled<T>(e, false); }
+    template<typename T> void Disable(DeferredEntity e) { SetEnabled<T>(e, false); }
 
     ParallelWriter AsParallelWriter() noexcept {
         return ParallelWriter(this);
