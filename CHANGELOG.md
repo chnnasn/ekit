@@ -8,11 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Component signals for construction, explicit updates and pre-removal reads,
+  plus `AddOrReplace`, `HasAll`, `HasAny` and `RegisterSparseComponents`.
+- Opt-in stable sparse slots for long-lived references and immovable components.
+- `Query::ToEntities()` snapshots and per-pass `PickingMap` for 32-bit pixel IDs.
 - Random-access and creation breakdown benchmark, including reservation cost and
   pool-level reads, with owning-component/page-boundary regression coverage.
 
 ### Changed
 
+- World rejects structural operations during iteration, patch functions and
+  lifecycle callbacks. Apply queued structural edits after the traversal.
 - Sparse components now use allocator-backed fixed pages instead of `std::deque`.
   Growth preserves references, reserve allocates uninitialized pages, and removal
   destroys components while retaining capacity until clear/destruction.

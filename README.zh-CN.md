@@ -108,7 +108,7 @@ world.Query<Position, Velocity>()
 
 - **实体（Entity）**：强类型、带世代编号的句柄，可安全处理失效句柄（`Entity::Null`、`IsAlive`，槽位回收时自动递增世代编号）。
 - **组件（Component）** 可通过宏声明或为外部类型特化 `ekit::IsComponent<T>`。`RegisterComponent<T>()` 将平凡可复制类型放入密集原型列；`RegisterSparseComponent<T>()` 使用按类型分页的稀疏存储，也支持持有资源的组件。
-- **世界（World）**：实体创建与销毁、组件 `Add / Emplace / Set / Get / TryGet / Has / Remove / Patch / Clear`、命名实体、批量注册和 `ClearAll`。
+- **世界（World）**：实体创建与销毁、组件 `Add / Emplace / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / Patch / ClearComponent`、命名实体、批量注册和 `ClearAll`。
 - **查询（Query）**：支持 `Where / With / Without / Optional / ForEach / Count` 的流畅查询，并从符合条件的存储中最小的那个开始迭代：
   ```cpp
   world.Query<Position, Velocity>()
@@ -159,6 +159,64 @@ world.Query<Position, Velocity>()
 
 并发系统应各自创建查询对象。不同查询共享 World 的查询计划，每个对象维护自己的绑定和谓词。
 通过 const World 查询时，组件引用和可选组件指针均为只读。
+
+## 场景接入
+
+### 组件生命周期
+
+在注册组件后连接监听器。下面的示例把变更记录交给渲染缓存或物理系统处理。
+
+```cpp
+ekit::World world;
+world.RegisterSparseComponents<Position, Velocity>();
+std::vector<ekit::Entity> dirty;
+auto changed = [&](ekit::Entity e) { dirty.push_back(e); };
+auto created = world.OnConstruct<Position>().Connect(changed);
+auto updated = world.OnUpdate<Position>(changed);
+auto removed = world.OnDestroy<Position>([](ekit::World& w, ekit::Entity e) {
+    const auto& position = w.Get<Position>(e);  // 此时仍可读取旧值
+});
+auto player = world.Create("player");
+world.AddOrReplace<Position>(player, 1.f, 2.f);
+world.Patch<Position>(player, [](Position& p) { p.x += 1.f; });
+world.Destroy(player);
+created.Unsubscribe();
+updated.Unsubscribe();
+removed.Unsubscribe();
+```
+
+| 操作 | 同步通知 |
+| --- | --- |
+| `Add`、`Emplace`、首次 `Set` 或 `AddOrReplace` | 插入成功后触发 `OnConstruct` |
+| 替换已有组件、成功完成 `Patch` | 写入后触发 `OnUpdate`。直接修改引用不会触发 |
+| `Remove`、`ClearComponent`、`Destroy`、`ClearAll` | 移除前触发 `OnDestroy`。销毁实体时仍可读取名称及所有同实体组件 |
+
+World 析构时不会调用监听器。需要通知时，在监听器依赖的对象仍存活期间显式调用 `ClearAll()`。
+回调异常向外传播。插入或替换已生效，销毁回调抛出时当前组件仍在。批量操作不会回滚已完成的工作。
+并行写入时，监听器也可能并行执行。请同步共享状态，在独占访问 World 时连接和断开监听器。
+
+### 引用与结构修改
+
+常规 Sparse 的交换删除可能移动最后一个组件。若脚本或物理后端需长期持有地址，在类型内使用
+`EKIT_STABLE_SPARSE_COMPONENT(Body);` 替代 `EKIT_COMPONENT(Body);`，并调用 `world.RegisterSparseComponent<Body>()`。
+外部组件也可特化 `ekit::StableSparse<Body>` 为 `std::true_type`。此模式多一次索引查找并保留可重用的空槽。
+删除其他实体时地址不变，组件自身移除或清空后引用失效。不可移动赋值的组件用 `Add` 构造，用 `Patch` 修改。
+
+查询、`ForEachEntity`、`Patch` 及生命周期回调期间，World 会拒绝结构修改并抛出 `EkitException`。
+仍可修改已有组件的值。请在遍历后回放场景命令，或先收集完整句柄。结构写入仍需独占访问。
+通过 World 执行增删，以保持成员位图和通知同步。底层存储接口只供直接访问数据。
+
+```cpp
+for (auto e : world.Query<Position>().Without<Velocity>().ToEntities()) {
+    if (world.IsAlive(e)) world.Destroy(e);
+}
+```
+
+### 32 位拾取
+
+每次拾取绘制使用一张 `ekit::PickingMap pixels(world)`，将 `pixels.Add(e)` 的结果写入有符号 32 位缓冲区，
+背景值为 `-1`。回读时用同一张表调用 `pixels.Resolve(world, id)`。越界、实体已销毁、代际变化或 World 已更换时返回
+`Entity::Null`。每张表的编号从零开始，异步回读需保留对应帧的表。场景持久化继续使用应用自己的 UUID。
 
 ## 集成
 
@@ -214,8 +272,9 @@ powershell -ExecutionPolicy Bypass -File examples/boids/render.ps1 -Fps 30   # -
 
 ## 构建与测试
 
-两个 Release 测试程序各连续通过 10 次。常规套件含 87 个用例，单次执行通过 125,588 项检查。分配失败套件含 3 个用例，单次执行通过 145 项检查。
+两个 Release 测试程序各连续通过 10 次。常规套件含 94 个用例，单次执行通过 128,882 项检查。分配失败套件含 3 个用例，单次执行通过 145 项检查。
 
+- 场景接入测试覆盖生命周期顺序、取消订阅、稀疏组件地址稳定性、过期拾取 ID 和延迟结构修改。
 - 实体销毁和 `ClearAll` 后，旧句柄仍失效。密集、稀疏及混合查询覆盖只读访问、可选组件和批量边界。
 - 调度器测试验证多个系统读写同一组件时的执行顺序。并行查询测试检查每个实体是否恰好被处理一次。
 - 分配失败测试在创建命名实体和调度系统时注入异常，随后验证创建回滚、已提交任务的收尾和重试结果。
@@ -232,6 +291,7 @@ ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:1
 include/ekit/
   core.hpp        异常、TypeList、类型 ID
   entity.hpp      Entity（带世代编号的句柄）
+  picking.hpp     按绘制批次映射 32 位拾取 ID 到完整实体句柄
   component.hpp   EKIT_COMPONENT、Archetype（SoA）+ ComponentStorage（稀疏集）
   query.hpp       流畅 Query（Where / With / Without / Optional / ForEach / ForEachBatch / ForEachParallel）
   stream.hpp      ScratchSoa<Ts...> 收集后批处理暂存缓冲
@@ -262,7 +322,7 @@ examples/
 
 ## 稀疏存储与批量创建容量
 
-资源组件和频繁增删的组件继续使用 `RegisterSparseComponent<T>()`。稀疏组件需要支持移动赋值，以便执行交换删除。插入时可以传入构造参数。当前实现按 2 的幂次元素数量分页，
+资源组件和频繁增删的组件继续使用 `RegisterSparseComponent<T>()`。默认稀疏组件需要支持移动赋值，以便执行交换删除。插入时可以传入构造参数。当前实现按 2 的幂次元素数量分页，
 每页目标大小为 4 KiB；大于该大小的类型每页放一个元素。追加和预留容量不会移动已有组件。
 删除会立即执行析构，但保留页面容量供复用；交换删除仍可能使被删除组件和被移入的池尾组件引用失效。
 `ClearComponent`、`ClearAll` 或存储析构会释放组件页。

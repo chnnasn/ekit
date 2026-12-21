@@ -121,8 +121,8 @@ A runnable tour of the ergonomic surface lives in
 - **Entity** — strong-typed, generation-based handle with dangling-handle safety
   (`Entity::Null`, `IsAlive`, automatic slot recycling with generation bumps).
 - **Component** — declare a component with the macro or specialize `ekit::IsComponent<T>` for an external type. `RegisterComponent<T>()` uses dense archetype columns for trivially copyable types. `RegisterSparseComponent<T>()` uses per-type paged storage and supports owning components.
-- **World** — entity create/destroy, component `Add / Emplace / Set / Get / TryGet /
-  Has / Remove / Patch / Clear`, named entities, batch registration, `ClearAll`.
+- **World** — entity create/destroy, component `Add / Emplace / Set / AddOrReplace / Get / TryGet /
+  Has / HasAll / HasAny / Remove / Patch / ClearComponent`, named entities, batch registration, `ClearAll`.
 - **Query** — fluent queries with `Where / With / Without / Optional / ForEach / Count`,
   iterating the smallest matching storage:
   ```cpp
@@ -179,6 +179,67 @@ A runnable tour of the ergonomic surface lives in
 Each concurrent caller should build its own query object. Queries share World-level plans,
 but each query maintains its own bindings and predicate. A const World supplies read-only
 component references and optional pointers.
+
+## Scene integration
+
+### Component lifecycle
+
+Register components before connecting handlers. A renderer or physics system can collect changed handles like this.
+
+```cpp
+ekit::World world;
+world.RegisterSparseComponents<Position, Velocity>();
+std::vector<ekit::Entity> dirty;
+auto changed = [&](ekit::Entity e) { dirty.push_back(e); };
+auto created = world.OnConstruct<Position>().Connect(changed);
+auto updated = world.OnUpdate<Position>(changed);
+auto removed = world.OnDestroy<Position>([](ekit::World& w, ekit::Entity e) {
+    const auto& position = w.Get<Position>(e);  // still readable
+});
+auto player = world.Create("player");
+world.AddOrReplace<Position>(player, 1.f, 2.f);
+world.Patch<Position>(player, [](Position& p) { p.x += 1.f; });
+world.Destroy(player);
+created.Unsubscribe();
+updated.Unsubscribe();
+removed.Unsubscribe();
+```
+
+| Operation | Synchronous notification |
+| --- | --- |
+| `Add`, `Emplace`, first `Set` or `AddOrReplace` | `OnConstruct` after successful insertion |
+| Replace a component or complete a `Patch` | `OnUpdate` after the write. Direct reference edits are silent |
+| `Remove`, `ClearComponent`, `Destroy`, `ClearAll` | `OnDestroy` before removal. Entity destruction preserves the name and all sibling components during callbacks |
+
+World destruction skips callbacks. Call `ClearAll()` explicitly while listeners and their dependencies are alive if shutdown needs notifications.
+Exceptions propagate. Inserts and replacements remain committed, and a throwing destroy handler leaves the current component in place.
+Bulk operations do not roll back completed work. Parallel writes can invoke listeners concurrently. Synchronize shared handler state and connect or disconnect only with exclusive World access.
+
+### References and structural changes
+
+Ordinary sparse removal can move the last component. For stable addresses across removal of other entities,
+declare `EKIT_STABLE_SPARSE_COMPONENT(Body);` in place of `EKIT_COMPONENT(Body);` and call
+`world.RegisterSparseComponent<Body>()`. External components can specialize `ekit::StableSparse<Body>` to
+`std::true_type`. This adds an index lookup and retains reusable slots. Removing the component itself or clearing
+its storage invalidates its references. Use `Add` and `Patch` for immovable components.
+
+World rejects structural changes during query iteration, `ForEachEntity`, `Patch` and lifecycle callbacks with
+`EkitException`. Existing component values remain writable. Play back scene commands after iteration or collect a
+snapshot of handles first. Structural writes still require exclusive access. Use World operations for membership
+changes to keep masks and notifications in sync, reserving low-level storage access for data reads and writes.
+
+```cpp
+for (auto e : world.Query<Position>().Without<Velocity>().ToEntities()) {
+    if (world.IsAlive(e)) world.Destroy(e);
+}
+```
+
+### 32-bit picking
+
+Create an `ekit::PickingMap pixels(world)` for each picking pass. Write `pixels.Add(e)` to a signed 32-bit
+target cleared to `-1`. Keep that pass's table with its readback, since IDs start at zero in each table.
+`pixels.Resolve(world, id)` returns `Entity::Null` for an invalid pixel, dead or recycled handle, or a different World.
+Use application UUIDs for persistent scene data.
 
 ## Integration
 
@@ -238,8 +299,9 @@ Sequential updates and frequent changes in component membership favor different 
 
 ## Build and test
 
-Both Release test executables passed ten consecutive runs. Each run of the main suite executed 87 cases and passed 125,588 checks. The allocation-failure suite executed three cases and passed 145 checks per run.
+Both Release test executables passed ten consecutive runs. Each run of the main suite executed 94 cases and passed 128,882 checks. The allocation-failure suite executed three cases and passed 145 checks per run.
 
+- Scene integration tests cover lifecycle ordering, disconnected handlers, stable sparse addresses, stale picking IDs and deferred structural edits.
 - Entity destruction and `ClearAll` invalidate stale handles. Dense, sparse and mixed queries cover read-only access, optional components and batch boundaries.
 - Scheduler regression tests check ordering when systems update the same component. Parallel query tests check that each entity is visited exactly once.
 - Allocation-failure tests inject exceptions during named entity creation and system scheduling, then verify rollback, completion of submitted work and successful retries.
@@ -256,6 +318,7 @@ ctest --test-dir build_test -C Release --output-on-failure --repeat until-fail:1
 include/ekit/
   core.hpp        exceptions, TypeList, type ids
   entity.hpp      Entity (generation-based handle)
+  picking.hpp     per-pass mapping from signed 32-bit pixel IDs to full handles
   component.hpp   EKIT_COMPONENT, Archetype (SoA) + ComponentStorage (sparse set)
   query.hpp       fluent Query (Where / With / Without / Optional / ForEach / ForEachBatch / ForEachParallel)
   stream.hpp      ScratchSoa<Ts...> collect-then-batch staging buffer
@@ -288,7 +351,7 @@ examples/
 
 Dense components must be trivially copyable. Register components containing
 `std::string`, containers, or resource owners with `RegisterSparseComponent<T>()`.
-Sparse components must be move assignable for swap removal. Their constructor arguments are supplied at insertion.
+Default sparse components must be move assignable for swap removal. Their constructor arguments are supplied at insertion.
 Sparse storage uses paged storage: appending preserves existing component references.
 Swap-and-pop removal invalidates references to the removed component and the last
 component moved into its slot; clearing or destroying the world invalidates all
