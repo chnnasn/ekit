@@ -108,8 +108,8 @@ world.Query<Position, Velocity>()
 
 - **实体（Entity）**：强类型、带世代编号的句柄，可安全处理失效句柄（`Entity::Null`、`IsAlive`，槽位回收时自动递增世代编号）。
 - **组件（Component）** 可通过宏声明或为外部类型特化 `ekit::IsComponent<T>`。`RegisterComponent<T>()` 将平凡可复制类型放入密集原型列；`RegisterSparseComponent<T>()` 使用按类型分页的稀疏存储，也支持持有资源的组件。
-- **世界（World）**：实体创建与销毁、组件 `Add / Emplace / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / Patch / ClearComponent`、命名实体、批量注册和 `ClearAll`。
-- **查询（Query）**：支持 `Where / With / Without / Optional / ForEach / Count` 的流畅查询，并从符合条件的存储中最小的那个开始迭代：
+- **世界（World）**：实体 `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`、组件 `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / ClearComponent / TrimExcess / GetStorageStatistics`、命名实体、批量注册和 `ClearAll`。
+- **查询（Query）**：支持 `Where / With / WithAny / Without / Optional / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce` 的流畅查询，并具备 O(1) / O(Archetype 数) 快速路径：
   ```cpp
   world.Query<Position, Velocity>()
        .With<Renderable>()
@@ -148,13 +148,21 @@ world.Query<Position, Velocity>()
   系统至少声明 `Reads` 或 `Writes` 之一。不访问组件的系统可声明 `using Reads = ekit::TypeList<>`。
   默认按数据依赖执行，生产者先于消费者。两个系统都更新同一组件时，在其他依赖允许的情况下按注册顺序串行执行。
   矛盾的数据流会抛出异常。若需要按注册顺序处理所有读写冲突，使用 `Scheduler(4, ScheduleOrder::Registration)`。
-- **事件（Event）**：使用 `world.Subscribe<T>(handler)` / `world.Emit<T>(args...)`：
+- **事件（Event）**：使用 `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)`（RAII）/ `world.Emit<T>(args...)`，内部采用侵入式空闲链表实现无分配退订：
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };
-  ekit::EventSubscription sub = world.Subscribe<HitEvent>(
+  auto sub = world.SubscribeScoped<HitEvent>(
       [](const HitEvent& ev) { /* ... */ });
   world.Emit<HitEvent>(10, target);
-  sub.Unsubscribe();
+  ```
+- **命令缓冲区（CommandBuffer）**：基于分块 Arena 的延迟结构修改（`Create`、`Destroy`、`Add`、`Set`、`Remove`、`Patch`、`SetName`）、强类型 `DeferredEntity` 延迟实体句柄，以及支持确定性排序（`At(sort_key)`）的无锁 `AsParallelWriter()`：
+  ```cpp
+  ekit::CommandBuffer commands(world);
+  auto writer = commands.AsParallelWriter();
+  world.Query<Health>().ForEachParallel(pool, [&](ekit::Entity e, const Health& h) {
+      if (h.hp <= 0) writer.Destroy(e);
+  });
+  commands.Playback();
   ```
 
 并发系统应各自创建查询对象。不同查询共享 World 的查询计划，每个对象维护自己的绑定和谓词。
@@ -272,12 +280,15 @@ powershell -ExecutionPolicy Bypass -File examples/boids/render.ps1 -Fps 30   # -
 
 ## 构建与测试
 
-两个 Release 测试程序各连续通过 10 次。常规套件含 94 个用例，单次执行通过 128,882 项检查。分配失败套件含 3 个用例，单次执行通过 145 项检查。
+两个 Release 测试程序各连续通过 10 次。常规套件含 107 个用例，单次执行通过 628,852 项检查（含 3 组随机种子共 105,000 次随机操作一致性验证）。分配失败套件含 4 个用例，单次执行通过 167 项检查。
 
+- v0.2.0 测试覆盖批量实体创建/销毁（`CreateMany`、`DestroyMany`、`CreateWith`、`CreateManyWith`）、`AddRange`/`RemoveRange`、低/高覆盖率稀疏 `ClearComponent`、`TrimExcess`、`WithAny`、`Skip`/`Take`、`Any`/`Empty`/`FirstOrNull`、`CopyEntitiesTo`、`Compile`、`Sum`/`Min`/`Max`/`Reduce`、`SubscribeScoped`、动态拓扑调度、`CommandBuffer`（串行/延迟实体/并行/异常恢复）及参考模型随机一致性校验。
 - 场景接入测试覆盖生命周期顺序、取消订阅、稀疏组件地址稳定性、过期拾取 ID 和延迟结构修改。
 - 实体销毁和 `ClearAll` 后，旧句柄仍失效。密集、稀疏及混合查询覆盖只读访问、可选组件和批量边界。
 - 调度器测试验证多个系统读写同一组件时的执行顺序。并行查询测试检查每个实体是否恰好被处理一次。
-- 分配失败测试在创建命名实体和调度系统时注入异常，随后验证创建回滚、已提交任务的收尾和重试结果。
+- 分配失败测试在创建命名实体、批量创建和调度系统时注入异常，随后验证创建回滚、已提交任务的收尾和重试结果。
+
+详见 [v0.2.0 性能对比报告](benchmarks/v02_comparison.zh-CN.md)（基线 `b037eec` 对照 v0.2.0）。
 
 ```powershell
 cmake -S . -B build_test -DEKIT_BUILD_TESTS=ON -DEKIT_BUILD_BOIDS=OFF
@@ -296,7 +307,8 @@ include/ekit/
   query.hpp       流畅 Query（Where / With / Without / Optional / ForEach / ForEachBatch / ForEachParallel）
   stream.hpp      ScratchSoa<Ts...> 收集后批处理暂存缓冲
   parallel.hpp    可复用 ThreadPool + 分块 ParallelFor
-  world.hpp       World、组件 CRUD、命名实体、事件、C# 风格快捷方法
+  world.hpp       World、组件 CRUD、批量创建、命名实体、事件、C# 风格快捷方法
+  command_buffer.hpp  CommandBuffer、DeferredEntity、ParallelWriter（分块 Arena）
   system.hpp      系统接口 + Reads/Writes 提取
   scheduler.hpp   依赖图调度器 + 线程池
   ekit.hpp        统一入口

@@ -121,10 +121,9 @@ A runnable tour of the ergonomic surface lives in
 - **Entity** — strong-typed, generation-based handle with dangling-handle safety
   (`Entity::Null`, `IsAlive`, automatic slot recycling with generation bumps).
 - **Component** — declare a component with the macro or specialize `ekit::IsComponent<T>` for an external type. `RegisterComponent<T>()` uses dense archetype columns for trivially copyable types. `RegisterSparseComponent<T>()` uses per-type paged storage and supports owning components.
-- **World** — entity create/destroy, component `Add / Emplace / Set / AddOrReplace / Get / TryGet /
-  Has / HasAll / HasAny / Remove / Patch / ClearComponent`, named entities, batch registration, `ClearAll`.
-- **Query** — fluent queries with `Where / With / Without / Optional / ForEach / Count`,
-  iterating the smallest matching storage:
+- **World** — entity `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`, component `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / ClearComponent / TrimExcess / GetStorageStatistics`, named entities, batch registration, `ClearAll`.
+- **Query** — fluent queries with `Where / With / WithAny / Without / Optional / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce`,
+  iterating the smallest matching storage with O(1) / O(archetypes) fast paths:
   ```cpp
   world.Query<Position, Velocity>()
        .With<Renderable>()
@@ -167,13 +166,21 @@ A runnable tour of the ergonomic surface lives in
   The default ordering runs producers before consumers. Systems that both update a component
   run in registration order when their other dependencies permit it. Contradictory dataflow raises an exception.
   Use `Scheduler(4, ScheduleOrder::Registration)` to order all conflicting accesses by registration.
-- **Event** — `world.Subscribe<T>(handler)` / `world.Emit<T>(args...)`:
+- **Event** — `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)` (RAII) / `world.Emit<T>(args...)` with allocation-free intrusive-list unsubscribe:
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };
-  ekit::EventSubscription sub = world.Subscribe<HitEvent>(
+  auto sub = world.SubscribeScoped<HitEvent>(
       [](const HitEvent& ev) { /* ... */ });
   world.Emit<HitEvent>(10, target);
-  sub.Unsubscribe();
+  ```
+- **CommandBuffer** — chunked-arena deferred structural edits (`Create`, `Destroy`, `Add`, `Set`, `Remove`, `Patch`, `SetName`), strong-typed `DeferredEntity` handles, and lock-free `AsParallelWriter()` with deterministic `At(sort_key)` ordering:
+  ```cpp
+  ekit::CommandBuffer commands(world);
+  auto writer = commands.AsParallelWriter();
+  world.Query<Health>().ForEachParallel(pool, [&](ekit::Entity e, const Health& h) {
+      if (h.hp <= 0) writer.Destroy(e);
+  });
+  commands.Playback();
   ```
 
 Each concurrent caller should build its own query object. Queries share World-level plans,
@@ -299,12 +306,15 @@ Sequential updates and frequent changes in component membership favor different 
 
 ## Build and test
 
-Both Release test executables passed ten consecutive runs. Each run of the main suite executed 94 cases and passed 128,882 checks. The allocation-failure suite executed three cases and passed 145 checks per run.
+Both Release test executables passed ten consecutive runs. Each run of the main suite executed 107 cases and passed 628,852 checks (including 105,000 randomized ECS consistency operations across three seeds). The allocation-failure suite executed four cases and passed 167 checks per run.
 
+- v0.2.0 tests cover bulk entity creation/destruction (`CreateMany`, `DestroyMany`, `CreateWith`, `CreateManyWith`), `AddRange`/`RemoveRange`, low- and high-coverage sparse `ClearComponent`, `TrimExcess`, `WithAny`, `Skip`/`Take`, `Any`/`Empty`/`FirstOrNull`, `CopyEntitiesTo`, `Compile`, `Sum`/`Min`/`Max`/`Reduce`, `SubscribeScoped`, dynamic topological scheduling, `CommandBuffer` (serial, deferred, parallel, error recovery), and a multi-seed reference-model consistency oracle.
 - Scene integration tests cover lifecycle ordering, disconnected handlers, stable sparse addresses, stale picking IDs and deferred structural edits.
 - Entity destruction and `ClearAll` invalidate stale handles. Dense, sparse and mixed queries cover read-only access, optional components and batch boundaries.
 - Scheduler regression tests check ordering when systems update the same component. Parallel query tests check that each entity is visited exactly once.
-- Allocation-failure tests inject exceptions during named entity creation and system scheduling, then verify rollback, completion of submitted work and successful retries.
+- Allocation-failure tests inject exceptions during named entity creation, bulk creation, and system scheduling, then verify rollback, completion of submitted work and successful retries.
+
+See [v0.2.0 performance comparison](benchmarks/v02_comparison.md) for baseline (`b037eec`) vs v0.2.0 measurements.
 
 ```powershell
 cmake -S . -B build_test -DEKIT_BUILD_TESTS=ON -DEKIT_BUILD_BOIDS=OFF
@@ -323,7 +333,8 @@ include/ekit/
   query.hpp       fluent Query (Where / With / Without / Optional / ForEach / ForEachBatch / ForEachParallel)
   stream.hpp      ScratchSoa<Ts...> collect-then-batch staging buffer
   parallel.hpp    reusable ThreadPool + chunked ParallelFor
-  world.hpp       World, component CRUD, named entities, events, C#-style shortcuts
+  world.hpp       World, component CRUD, bulk creation, named entities, events, C#-style shortcuts
+  command_buffer.hpp  CommandBuffer, DeferredEntity, ParallelWriter (chunked arena)
   system.hpp      system interface + Reads/Writes extraction
   scheduler.hpp   dependency-graph scheduler + thread pool
   ekit.hpp        unified entry point

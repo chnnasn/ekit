@@ -4,9 +4,42 @@ All notable changes to ekit are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-21
+
+Performance, query ergonomics, and deferred structural mutation upgrade.
 
 ### Added
+
+- **Bulk entity & multi-component operations**:
+  - `World::CreateMany(count)` / `World::CreateMany(std::span<Entity>)` and `World::DestroyMany(std::span<const Entity>)`.
+  - `World::CreateWith(Ts&&...)` and `World::CreateManyWith<Ts...>(count/span, [init])` for direct target-archetype placement without intermediate migrations.
+  - `World::AddRange(entity, Ts&&...)` and `World::RemoveRange<Ts...>(entity)` for single-transition multi-component edits.
+  - `World::TrimExcess()`, `World::TrimExcess<T>()`, `World::GetStorageStatistics<T>()`, and `World::Versions()`.
+- **Query LINQ & fast-path upgrades**:
+  - `Query::Any()`, `Query::Empty()`, `Query::FirstOrNull()`, `World::Any<Ts...>()`.
+  - `Query::CopyEntitiesTo(std::vector<Entity>&)` for allocation-free reusable entity snapshots.
+  - `Query::WithAny<Ts...>()` (dense archetype-level and sparse/mixed per-entity OR-group filters, chainable).
+  - `Query::Skip(n)`, `Query::Take(n)`, and `Query::Compile()`.
+  - Zero-intermediate-allocation aggregations: `Query::Sum`, `Query::Min`, `Query::Max`, and `Query::Reduce`.
+- **CommandBuffer** (`include/ekit/command_buffer.hpp`):
+  - Arena-backed deferred mutations (`Create`, `Destroy`, `SetName`, `Add`, `Emplace`, `Set`, `AddOrReplace`, `Remove`, `Patch`) with zero per-command `std::function` heap allocations.
+  - Strong-typed `DeferredEntity` with generation/epoch safety and `CommandBuffer::Resolve(DeferredEntity)`.
+  - Lock-free thread-local `CommandBuffer::AsParallelWriter()` with deterministic ordering (`writer.At(sort_key)`).
+  - Strict playback guards (cross-world rejection, iteration rejection, re-entrancy rejection, exception preservation of unattempted commands).
+- **Scoped event subscriptions**:
+  - RAII `ScopedEventSubscription` and `World::SubscribeScoped<T>(handler)`.
+- **Tests & Benchmarks**:
+  - Dedicated v0.2.0 feature suite (`tests/v02_features.cpp`), 105,000-operation multi-seed randomized ECS consistency oracle (`tests/randomized_consistency.cpp`), and bulk creation allocation-failure rollback test (`tests/allocation_failures.cpp`).
+  - v0.2.0 baseline/optimized benchmark suite (`benchmarks/v02_suite.cpp`, `benchmarks/v02_features_bench.cpp`) and bilingual comparison reports (`benchmarks/v02_comparison.md`, `benchmarks/v02_comparison.zh-CN.md`).
+
+### Changed
+
+- **Storage & Archetype transitions**: cached flat `Archetype::TransitionPlan` column-copy plans; low-coverage sparse `ClearComponent<T>()` and `ComponentStorage::Clear()` now scan active holders instead of the entire entity range.
+- **Query execution & caching**: pre-populated lock-free `QueryCache::columns`, atomic fast-path `AcquireQueryCache()`, compact `matched_aids` lists, O(matched archetypes) / O(1) fast paths for `Count()`, `Any()`, `FirstOrNull()`, and `CopyEntitiesTo()`, plus zero-branch `ExecuteSerialFast`.
+- **EventBus**: intrusive free list and pending-free list eliminate heap allocations on `Unsubscribe` (outside and inside `Emit`).
+- **Scheduler**: inverted component indices + Pearce-Kelly dynamic topological ordering for writer-writer tie-breakers (~352x faster graph build for 100 shared writers), cached `serial_order` for zero-allocation serial runs (~33x faster), and reused parallel atomic indegree buffer.
+
+### Earlier in Unreleased
 
 - Component signals for construction, explicit updates and pre-removal reads,
   plus `AddOrReplace`, `HasAll`, `HasAny` and `RegisterSparseComponents`.
