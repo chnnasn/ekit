@@ -66,6 +66,7 @@ python benchmarks/write_boids_report.py
 
 以下研究报告记录各自标明的提交、对照版本与工作负载。
 
+- [v0.2.0 性能对比报告（b037eec 对照 v0.2.0）](v02_comparison.zh-CN.md)
 - [随机访问与分页创建](random_create.zh-CN.md) · [密集与稀疏访问路径](access_paths.zh-CN.md) · [稀疏查询覆盖率](sparse_query.zh-CN.md)
 - [原生 ECS 与 EnTT 3.15.0 对照](ecs_comparison.zh-CN.md) · [TomCat 引擎接入](tomcat_integration.zh-CN.md)
 - [上一轮 Boids 原始矩阵](boids_retest_raw/) · [早期调度器输出](ekit_boids_bench_raw.txt) · [早期 EnTT 对照输出](entt_vs_ekit_raw.txt)

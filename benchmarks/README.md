@@ -66,6 +66,7 @@ Correctness was checked separately. Two Release executables cover 90 cases and e
 
 Each report identifies the revision, comparison version and workload it measured.
 
+- [v0.2.0 performance comparison (b037eec vs v0.2.0)](v02_comparison.md)
 - [Random access and paged creation](random_create.md) · [Dense and sparse access paths](access_paths.md) · [Sparse query coverage](sparse_query.md)
 - [Native ECS and EnTT 3.15.0 comparison](ecs_comparison.md) · [TomCat engine integration](tomcat_integration.md)
 - [Previous Boids matrices](boids_retest_raw/) · [Early scheduler output](ekit_boids_bench_raw.txt) · [Early EnTT comparison output](entt_vs_ekit_raw.txt)
