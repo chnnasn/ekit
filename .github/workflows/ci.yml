@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows MSVC Debug
+            os: windows-latest
+            compiler: msvc
+            build_type: Debug
+            sanitizers: false
+            exclude_alloc_tests: true
+
+          - name: Windows MSVC Release
+            os: windows-latest
+            compiler: msvc
+            build_type: Release
+            sanitizers: false
+            exclude_alloc_tests: false
+
+          - name: Windows clang-cl Release
+            os: windows-latest
+            compiler: clang-cl
+            build_type: Release
+            sanitizers: false
+            exclude_alloc_tests: false
+
+          - name: Ubuntu GCC Debug
+            os: ubuntu-latest
+            compiler: gcc
+            build_type: Debug
+            sanitizers: false
+            exclude_alloc_tests: false
+
+          - name: Ubuntu GCC Release (ASan/UBSan)
+            os: ubuntu-latest
+            compiler: gcc
+            build_type: Release
+            sanitizers: true
+            exclude_alloc_tests: true
+
+          - name: Ubuntu Clang Release (ASan/UBSan)
+            os: ubuntu-latest
+            compiler: clang
+            build_type: Release
+            sanitizers: true
+            exclude_alloc_tests: true
+
+          - name: macOS AppleClang Release
+            os: macos-latest
+            compiler: appleclang
+            build_type: Release
+            sanitizers: false
+            exclude_alloc_tests: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC environment
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+
+      - name: Configure (Windows MSVC)
+        if: matrix.compiler == 'msvc'
+        shell: pwsh
+        run: |
+          cmake -S . -B build `
+            -DEKIT_BUILD_TESTS=ON `
+            -DEKIT_BUILD_EXAMPLES=ON `
+            -DEKIT_BUILD_BOIDS=OFF `
+            -DEKIT_BUILD_BOIDS_LIVE=OFF
+
+      - name: Configure (Windows clang-cl)
+        if: matrix.compiler == 'clang-cl'
+        shell: pwsh
+        run: |
+          cmake -S . -B build -G Ninja `
+            -DCMAKE_C_COMPILER=clang-cl `
+            -DCMAKE_CXX_COMPILER=clang-cl `
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} `
+            -DEKIT_BUILD_TESTS=ON `
+            -DEKIT_BUILD_EXAMPLES=ON `
+            -DEKIT_BUILD_BOIDS=OFF `
+            -DEKIT_BUILD_BOIDS_LIVE=OFF
+
+      - name: Configure (Unix GCC / Clang / AppleClang)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          CXX_COMPILER="c++"
+          if [ "${{ matrix.compiler }}" = "gcc" ]; then
+            CXX_COMPILER="g++"
+          elif [ "${{ matrix.compiler }}" = "clang" ]; then
+            CXX_COMPILER="clang++"
+          fi
+
+          EXTRA_FLAGS=""
+          if [ "${{ matrix.sanitizers }}" = "true" ]; then
+            EXTRA_FLAGS="-fsanitize=address,undefined -fno-omit-frame-pointer"
+          fi
+
+          cmake -S . -B build \
+            -DCMAKE_CXX_COMPILER="${CXX_COMPILER}" \
+            -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} \
+            -DCMAKE_CXX_FLAGS="${EXTRA_FLAGS}" \
+            -DCMAKE_EXE_LINKER_FLAGS="${EXTRA_FLAGS}" \
+            -DEKIT_BUILD_TESTS=ON \
+            -DEKIT_BUILD_EXAMPLES=ON \
+            -DEKIT_BUILD_BOIDS=OFF \
+            -DEKIT_BUILD_BOIDS_LIVE=OFF
+
+      - name: Build
+        shell: bash
+        run: |
+          cmake --build build --config ${{ matrix.build_type }} --parallel 4
+
+      - name: Run CTest
+        shell: bash
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+        run: |
+          if [ "${{ matrix.exclude_alloc_tests }}" = "true" ]; then
+            ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure -E ekit_allocation_tests
+          else
+            ctest --test-dir build -C ${{ matrix.build_type }} --output-on-failure
+          fi
+
+      - name: Standalone Header Compile Check (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          CXX_COMPILER="c++"
+          if [ "${{ matrix.compiler }}" = "gcc" ]; then
+            CXX_COMPILER="g++"
+          elif [ "${{ matrix.compiler }}" = "clang" ]; then
+            CXX_COMPILER="clang++"
+          fi
+
+          mkdir -p build/header_check
+          for hdr in include/ekit/*.hpp; do
+            name=$(basename "$hdr")
+            echo "Checking standalone header: ekit/${name}"
+            printf '#include <ekit/%s>\nint main() { return 0; }\n' "$name" > "build/header_check/${name}.cpp"
+            "${CXX_COMPILER}" -std=c++20 -Wall -Wextra -Iinclude -fsyntax-only "build/header_check/${name}.cpp"
+          done
+
+      - name: Standalone Header Compile Check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/header_check | Out-Null
+          $compiler = if ("${{ matrix.compiler }}" -eq "clang-cl") { "clang-cl" } else { "cl" }
+          foreach ($hdr in Get-ChildItem -Path "include/ekit/*.hpp") {
+            Write-Host "Checking standalone header: ekit/$($hdr.Name)"
+            $src = "build/header_check/$($hdr.Name).cpp"
+            "#include <ekit/$($hdr.Name)>`nint main() { return 0; }`n" | Set-Content -Path $src -Encoding ASCII
+            & $compiler /nologo /std:c++20 /EHsc /W4 /Zs /Iinclude $src
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Multi-TU ODR Check (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          CXX_COMPILER="c++"
+          if [ "${{ matrix.compiler }}" = "gcc" ]; then
+            CXX_COMPILER="g++"
+          elif [ "${{ matrix.compiler }}" = "clang" ]; then
+            CXX_COMPILER="clang++"
+          fi
+
+          mkdir -p build/multi_tu
+          "${CXX_COMPILER}" -std=c++20 -pthread -Iinclude -c tests/multi_tu_a.cpp -o build/multi_tu/a.o
+          "${CXX_COMPILER}" -std=c++20 -pthread -Iinclude -c tests/multi_tu_b.cpp -o build/multi_tu/b.o
+          "${CXX_COMPILER}" -std=c++20 -pthread build/multi_tu/a.o build/multi_tu/b.o -o build/multi_tu/multi_tu_test
+          ./build/multi_tu/multi_tu_test
+
+      - name: Multi-TU ODR Check (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/multi_tu | Out-Null
+          $compiler = if ("${{ matrix.compiler }}" -eq "clang-cl") { "clang-cl" } else { "cl" }
+          & $compiler /nologo /std:c++20 /EHsc /bigobj /Iinclude /c tests/multi_tu_a.cpp /Fobuild/multi_tu/a.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $compiler /nologo /std:c++20 /EHsc /bigobj /Iinclude /c tests/multi_tu_b.cpp /Fobuild/multi_tu/b.obj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $compiler /nologo /std:c++20 /EHsc build/multi_tu/a.obj build/multi_tu/b.obj /Febuild/multi_tu/multi_tu_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & ./build/multi_tu/multi_tu_test.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
