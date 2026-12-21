@@ -14,6 +14,26 @@ struct Transform { int x; EKIT_COMPONENT(Transform); };
 struct Name { std::string value; EKIT_COMPONENT(Name); };
 struct Hidden { EKIT_COMPONENT(Hidden); };
 
+TEST(picking_ids_reject_stale_entities_and_replaced_worlds) {
+    World world, other;
+    ekit::PickingMap pixels(world);
+    static_assert(sizeof(ekit::PickingMap::Id) == 4);
+    pixels.Reserve(2);
+    auto e = world.Create();
+    auto id = pixels.Add(e);
+    CHECK(id == 0 && pixels.Resolve(world, id) == e);
+    CHECK(pixels.Add(Entity::Null) == -1);
+    CHECK(!pixels.Resolve(world, -1) && !pixels.Resolve(world, 1));
+    CHECK(other.Create() == e && !pixels.Resolve(other, id));
+    world.Destroy(e);
+    auto next = world.Create();
+    CHECK(next.GetIndex() == e.GetIndex() && next != e);
+    auto next_id = pixels.Add(next);
+    CHECK(!pixels.Resolve(world, id) && pixels.Resolve(world, next_id) == next);
+    world.ClearAll();
+    CHECK(!pixels.Resolve(world, next_id));
+}
+
 TEST(lifecycle_distinguishes_insert_replace_and_patch) {
     for (bool sparse : {false, true}) {
         World world;
