@@ -59,10 +59,18 @@ public:
             systems_.push_back(std::make_unique<detail::SystemWrapper<System>>(std::forward<T>(system)));
             graph_dirty_ = true;
         } else {
-            static_assert(valid, "ekit: AddSystem requires Execute(World&) and Reads/Writes component TypeLists. "
-                                 "Use TypeList<> for an independent system; check the spelling of Reads and Writes.");
+            static_assert(valid, "ekit: AddSystem requires Execute(World&) and Reads/Writes (or "
+                                 "ReadResources/WriteResources) TypeLists. "
+                                 "Use TypeList<> for an independent system; check spelling.");
         }
         return *this;
+    }
+
+    // Registers a reactive system declaring `using Observe = TypeList<...>` and
+    // OnAdded / OnChanged / OnRemoved callbacks.
+    template<typename T>
+    Scheduler& AddReactiveSystem(World& world, T&& system) {
+        return AddSystem(MakeReactiveSystem(world, std::forward<T>(system)));
     }
 
     Scheduler& SetThreadCount(std::size_t count) {
@@ -101,8 +109,8 @@ public:
 
 private:
     struct SystemDeps {
-        std::vector<ComponentTypeId> reads;
-        std::vector<ComponentTypeId> writes;
+        std::vector<std::size_t> reads;
+        std::vector<std::size_t> writes;
     };
 
     // Resolved execution plan, cached until the system set changes.
@@ -131,26 +139,44 @@ private:
         ExecGraph graph;
         graph.n = n;
 
-        // Resolve declared dependencies to runtime component ids and normalize.
-        std::vector<SystemDeps> deps(n);
+        // Resolve declared component & resource dependencies into a unified key space.
+        std::vector<std::vector<ComponentTypeId>> comp_reads(n), comp_writes(n);
+        std::vector<std::vector<ResourceTypeId>> res_reads(n), res_writes(n);
         ComponentTypeId max_cid = 0;
+        ResourceTypeId max_rid = 0;
         for (std::size_t i = 0; i < n; ++i) {
-            systems_[i]->GetDependencies(world, deps[i].reads, deps[i].writes);
-            std::sort(deps[i].reads.begin(), deps[i].reads.end());
-            deps[i].reads.erase(std::unique(deps[i].reads.begin(), deps[i].reads.end()), deps[i].reads.end());
-            std::sort(deps[i].writes.begin(), deps[i].writes.end());
-            deps[i].writes.erase(std::unique(deps[i].writes.begin(), deps[i].writes.end()), deps[i].writes.end());
-            if (!deps[i].reads.empty() && deps[i].reads.back() > max_cid) max_cid = deps[i].reads.back();
-            if (!deps[i].writes.empty() && deps[i].writes.back() > max_cid) max_cid = deps[i].writes.back();
+            systems_[i]->GetDependencies(world, comp_reads[i], comp_writes[i]);
+            systems_[i]->GetResourceDependencies(world, res_reads[i], res_writes[i]);
+            for (ComponentTypeId c : comp_reads[i]) if (c > max_cid) max_cid = c;
+            for (ComponentTypeId c : comp_writes[i]) if (c > max_cid) max_cid = c;
+            for (ResourceTypeId r : res_reads[i]) if (r > max_rid) max_rid = r;
+            for (ResourceTypeId r : res_writes[i]) if (r > max_rid) max_rid = r;
         }
 
-        // Inverted indices: component id -> sorted system indices.
         const std::size_t comp_slots = static_cast<std::size_t>(max_cid) + 1;
-        std::vector<std::vector<std::size_t>> readers_of(comp_slots);
-        std::vector<std::vector<std::size_t>> writers_of(comp_slots);
+        const std::size_t total_slots = comp_slots + (max_rid != 0 ? static_cast<std::size_t>(max_rid) + 1 : 0);
+
+        std::vector<SystemDeps> deps(n);
         for (std::size_t i = 0; i < n; ++i) {
-            for (ComponentTypeId c : deps[i].reads) readers_of[c].push_back(i);
-            for (ComponentTypeId c : deps[i].writes) writers_of[c].push_back(i);
+            deps[i].reads.reserve(comp_reads[i].size() + res_reads[i].size());
+            for (ComponentTypeId c : comp_reads[i]) deps[i].reads.push_back(static_cast<std::size_t>(c));
+            for (ResourceTypeId r : res_reads[i]) deps[i].reads.push_back(comp_slots + static_cast<std::size_t>(r));
+            std::sort(deps[i].reads.begin(), deps[i].reads.end());
+            deps[i].reads.erase(std::unique(deps[i].reads.begin(), deps[i].reads.end()), deps[i].reads.end());
+
+            deps[i].writes.reserve(comp_writes[i].size() + res_writes[i].size());
+            for (ComponentTypeId c : comp_writes[i]) deps[i].writes.push_back(static_cast<std::size_t>(c));
+            for (ResourceTypeId r : res_writes[i]) deps[i].writes.push_back(comp_slots + static_cast<std::size_t>(r));
+            std::sort(deps[i].writes.begin(), deps[i].writes.end());
+            deps[i].writes.erase(std::unique(deps[i].writes.begin(), deps[i].writes.end()), deps[i].writes.end());
+        }
+
+        // Inverted indices: unified dependency key -> sorted system indices.
+        std::vector<std::vector<std::size_t>> readers_of(total_slots);
+        std::vector<std::vector<std::size_t>> writers_of(total_slots);
+        for (std::size_t i = 0; i < n; ++i) {
+            for (std::size_t c : deps[i].reads) readers_of[c].push_back(i);
+            for (std::size_t c : deps[i].writes) writers_of[c].push_back(i);
         }
 
         // Bit-matrix for O(1) edge presence check + adjacency lists for traversal.
@@ -172,7 +198,7 @@ private:
         if (order_ == ScheduleOrder::Registration) {
             // Every conflicting pair (i, j) with i < j gets edge i -> j.
             // Strictly forward in registration order, so always acyclic.
-            for (std::size_t c = 0; c < comp_slots; ++c) {
+            for (std::size_t c = 0; c < total_slots; ++c) {
                 const auto& ws = writers_of[c];
                 const auto& rs = readers_of[c];
                 if (ws.empty()) continue;
@@ -195,11 +221,11 @@ private:
             }
         } else {
             // Hard dataflow edges: writer before reader (excluding shared RMW ties).
-            for (std::size_t c = 0; c < comp_slots; ++c) {
+            for (std::size_t c = 0; c < total_slots; ++c) {
                 const auto& ws = writers_of[c];
                 const auto& rs = readers_of[c];
                 if (ws.empty() || rs.empty()) continue;
-                const ComponentTypeId cid = static_cast<ComponentTypeId>(c);
+                const std::size_t cid = c;
                 for (std::size_t i : ws) {
                     const bool i_reads = std::binary_search(deps[i].reads.begin(), deps[i].reads.end(), cid);
                     for (std::size_t j : rs) {
@@ -245,7 +271,7 @@ private:
             // Collect soft writer-writer tie-breaker pairs (i < j) in canonical
             // registration order (matching the i = 0..n-1, j = i+1..n-1 loop).
             std::vector<std::pair<std::size_t, std::size_t>> soft_edges;
-            for (std::size_t c = 0; c < comp_slots; ++c) {
+            for (std::size_t c = 0; c < total_slots; ++c) {
                 const auto& ws = writers_of[c];
                 if (ws.size() < 2) continue;
                 for (std::size_t a = 0; a < ws.size(); ++a) {
