@@ -70,7 +70,7 @@ endif()
 if (EKIT_BUILD_TESTS)
     enable_testing()
     add_executable(ekit_tests tests/tests.cpp tests/sparse_lifetime.cpp tests/sparse_query.cpp tests/paged_storage.cpp
-                   tests/review_regressions.cpp)
+                   tests/review_regressions.cpp tests/scene_integration.cpp)
     target_link_libraries(ekit_tests PRIVATE ekit)
     if (MSVC)
         target_compile_options(ekit_tests PRIVATE /bigobj)

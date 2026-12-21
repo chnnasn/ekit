@@ -235,6 +235,8 @@ public:
 
     template<typename T>
     ComponentTypeId RegisterComponent() {
+        static_assert(!StableSparse<T>::value,
+                      "ekit: stable sparse components require RegisterSparseComponent<T>().");
         static_assert(std::is_trivially_copyable_v<T>,
                       "ekit: dense components must be trivially copyable; use RegisterSparseComponent<T>().");
         return RegisterComponentImpl<T, StorageKind::Dense>();
@@ -243,17 +245,22 @@ public:
     // Registers T in a per-type sparse set instead of the archetype storage.
     template<typename T>
     ComponentTypeId RegisterSparseComponent() {
-        if constexpr (std::is_move_assignable_v<T>) {
+        if constexpr (StableSparse<T>::value || std::is_move_assignable_v<T>) {
             return RegisterComponentImpl<T, StorageKind::Sparse>();
         } else {
             static_assert(std::is_move_assignable_v<T>,
-                          "ekit: sparse components must support move assignment for swap removal.");
+                          "ekit: use EKIT_STABLE_SPARSE_COMPONENT(T) for non-move-assignable components.");
         }
     }
 
     template<typename... Ts>
     void RegisterComponents() {
         (RegisterComponent<Ts>(), ...);
+    }
+
+    template<typename... Ts>
+    void RegisterSparseComponents() {
+        (RegisterSparseComponent<Ts>(), ...);
     }
 
     template<typename T>
@@ -496,7 +503,12 @@ public:
         if (component_kinds_[id] == StorageKind::Sparse) {
             auto& storage = SparseStorageAt<T>(id);
             if (T* existing = storage.TryGet(e.GetIndex())) {
-                *existing = T(std::forward<Args>(args)...);
+                if constexpr (std::is_move_assignable_v<T>) {
+                    *existing = T(std::forward<Args>(args)...);
+                } else {
+                    static_assert(std::is_move_assignable_v<T>,
+                                  "ekit: Set needs assignment. Use Add and Patch for immovable components.");
+                }
                 return *existing;
             }
             T& result = storage.Emplace(e.GetIndex(), std::forward<Args>(args)...);

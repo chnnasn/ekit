@@ -21,6 +21,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <typeindex>
 #include <unordered_map>
 #include <vector>
@@ -101,6 +102,18 @@ inline ComponentTypeId ComponentTypeIdOf() noexcept {
 #define EKIT_COMPONENT(Type)                                                                          \
     using IsEkitComponent = void;                                                                     \
     static constexpr const char* GetComponentName() noexcept { return #Type; }
+
+// Opt in per type, keeping ordinary sparse reads free of a policy branch.
+// External types can instead specialize StableSparse<T> to std::true_type.
+template<typename T, typename = void>
+struct StableSparse : std::false_type {};
+
+template<typename T>
+struct StableSparse<T, std::void_t<typename T::EkitStableSparse>> : std::true_type {};
+
+#define EKIT_STABLE_SPARSE_COMPONENT(Type) \
+    EKIT_COMPONENT(Type)                   \
+    using EkitStableSparse = void
 
 // ---------------------------------------------------------------------------
 // Component metadata (registered at runtime)
@@ -433,6 +446,10 @@ public:
         --size_;
         std::destroy_at(&At(size_));
     }
+    void Erase(std::size_t row) {
+        if (row != size_ - 1) At(row) = std::move(At(size_ - 1));
+        PopBack();
+    }
     void Clear() noexcept {
         while (size_ != 0) PopBack();
         pages_.clear();
@@ -451,11 +468,72 @@ private:
     std::size_t size_ = 0;
 };
 
+// Live rows occupy the prefix of order_. The suffix is a free list of empty
+// slots. Only indices move on erase, and recycling a slot never moves a T.
+template<typename T>
+class StablePagedComponents {
+public:
+    StablePagedComponents() = default;
+    StablePagedComponents(const StablePagedComponents&) = default;
+    StablePagedComponents& operator=(const StablePagedComponents&) = default;
+    StablePagedComponents(StablePagedComponents&& other) noexcept
+        : slots_(std::move(other.slots_)), order_(std::move(other.order_)),
+          size_(std::exchange(other.size_, 0)) {}
+    StablePagedComponents& operator=(StablePagedComponents&& other) noexcept {
+        if (this != &other) {
+            slots_ = std::move(other.slots_);
+            order_ = std::move(other.order_);
+            size_ = std::exchange(other.size_, 0);
+        }
+        return *this;
+    }
+
+    std::size_t Size() const { return size_; }
+    T& At(std::size_t row) { return *slots_.At(order_[row]); }
+    const T& At(std::size_t row) const { return *slots_.At(order_[row]); }
+
+    void Reserve(std::size_t capacity) {
+        order_.reserve(capacity);
+        slots_.Reserve(capacity);
+    }
+
+    template<typename... Args>
+    void EmplaceBack(Args&&... args) {
+        if (size_ == order_.size()) {
+            order_.push_back(static_cast<std::uint32_t>(size_));
+            try {
+                slots_.EmplaceBack();
+            } catch (...) {
+                order_.pop_back();
+                throw;
+            }
+        }
+        slots_.At(order_[size_]).emplace(std::forward<Args>(args)...);
+        ++size_;
+    }
+
+    void PopBack() { slots_.At(order_[--size_]).reset(); }
+    void Erase(std::size_t row) {
+        std::swap(order_[row], order_[size_ - 1]);
+        PopBack();
+    }
+    void Clear() noexcept {
+        slots_.Clear();
+        order_.clear();
+        size_ = 0;
+    }
+
+private:
+    PagedComponents<std::optional<T>> slots_;
+    std::vector<std::uint32_t> order_;
+    std::size_t size_ = 0;
+};
+
 } // namespace detail
 
 // Sparse-set storage: paged components + entity array + sparse index. Appending
-// preserves component references. Removal invalidates the removed and moved-last
-// component references; Clear invalidates all references. Removal is
+// preserves component references. Removal invalidates the removed and (unless
+// StableSparse<T>) moved-last references. Clear invalidates all references. Removal is
 // swap-and-pop (O(1)); random access is O(1) via the sparse index.
 template<typename T>
 class ComponentStorage final : public IComponentStorage {
@@ -524,12 +602,11 @@ public:
         }
         const std::size_t dense_index = static_cast<std::size_t>(sparse_[index]) - 1;
         const std::size_t last = components_.Size() - 1;
+        components_.Erase(dense_index);
         if (dense_index != last) {
-            components_.At(dense_index) = std::move(components_.At(last));
             entities_[dense_index] = entities_[last];
             sparse_[entities_[dense_index]] = static_cast<std::uint32_t>(dense_index) + 1;
         }
-        components_.PopBack();
         entities_.pop_back();
         sparse_[index] = 0;
         return true;
@@ -577,7 +654,8 @@ private:
         }
     }
 
-    detail::PagedComponents<T> components_;
+    std::conditional_t<StableSparse<T>::value, detail::StablePagedComponents<T>,
+                       detail::PagedComponents<T>> components_;
     std::vector<EntityId> entities_;
     std::vector<std::uint32_t> sparse_;
 };
