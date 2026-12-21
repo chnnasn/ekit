@@ -4,6 +4,36 @@ All notable changes to ekit are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-21
+
+Incremental ECS capabilities: zero-size tags, change & removal tracking, enableable components, world resources, deferred events, reactive observers, and world statistics.
+
+### Added
+
+- **Zero-size Tags** (`EKIT_TAG(T)`, `IsTag<T>`):
+  - `World::RegisterTag<T>()` / `RegisterTags<Ts...>()` (archetype-signature storage, 0 payload bytes, skipped during migration copies) and `World::RegisterSparseTag<T>()` / `RegisterSparseTags<Ts...>()` (`TagStorage<T>`, 0 payload bytes).
+  - `World::AddTag<T>(e)`, `World::RemoveTag<T>(e)`, `World::HasTag<T>(e)`, `World::ClearTag<T>()`.
+  - `Query::WithTag<Ts...>()` and `Query::WithoutTag<Ts...>()` (filter-only, never passes phantom tag arguments to callbacks; dense tags support `ForEachBatch`).
+  - `CommandBuffer::AddTag<T>` / `RemoveTag<T>` (serial and parallel).
+- **Change Tracking & Removal Tracking**:
+  - Opt-in `World::EnableChangeTracking<T>()` and `World::EnableRemovalTracking<T>()` (zero cost for components that do not opt in).
+  - `World::GetChangeVersion()`, `World::MarkChanged<T>(e)`, `World::DidChange<T>(e, since)`, RAII `World::Edit<T>(e)` (`ComponentEditGuard<T>` with `Cancel()`), `World::Removed<T>(since)`, `World::PruneRemovalLog(through)`, and `World::ClearRemovalLog<T>()`.
+  - Two-level `Query::Changed<T>(since)` filter with O(1) world-level and archetype-level early skipping across serial and parallel execution.
+- **Enableable Components** (`EKIT_ENABLEABLE()`, `IsEnableable<T>`):
+  - Compact entity-indexed `EnableBitSet` (~12.2 KiB per 100k entities) with `World::Enable<T>(e)`, `World::Disable<T>(e)`, `World::SetEnabled<T>(e, bool)`, and `World::IsEnabled<T>(e)`.
+  - Default queries automatically exclude disabled enableable components (and skip disabled optional components as `nullptr`), while `Has`/`Get`/`TryGet` remain accessible.
+  - `Query::IncludeDisabled()`, `Query::Enabled<Ts...>()`, and `Query::Disabled<Ts...>()`, plus `CommandBuffer::Enable<T>` / `Disable<T>` / `SetEnabled<T>`.
+- **World Resources & Scheduler Integration** (`EKIT_RESOURCE(T)`, `IsResource<T>`):
+  - `World::RegisterResource<T>(args...)`, `World::GetResource<T>()`, `World::TryGetResource<T>()`, `World::HasResource<T>()`, `World::SetResource<T>(args...)`, `World::RemoveResource<T>()` supporting move-only and immovable resource types.
+  - Systems can declare `using ReadResources = TypeList<...>` and `using WriteResources = TypeList<...>`; `Scheduler` analyzes component and resource dependencies in a unified DAG (including cross component/resource cycle detection).
+- **Deferred Events, Reactive Observer & World Statistics**:
+  - Thread-safe `World::Enqueue<T>(args...)`, `World::FlushEvents<T>()`, `World::FlushAllEvents()`, and `World::GetPendingEventCount<T>()`.
+  - RAII deduplicating `World::Observe<T>().OnAdd().OnUpdate().OnRemove()` (`EntityObserver` / `ObserverBuilder<T>`) with `Collect` / `Drain`.
+  - `ReactiveSystemAdapter<T>` (`MakeReactiveSystem` / `Scheduler::AddReactiveSystem`) for systems declaring `using Observe = TypeList<...>` and `OnAdded` / `OnChanged` / `OnRemoved`.
+  - `World::GetStatistics()` returning `WorldStatistics`.
+- **Tests & Benchmarks**:
+  - Comprehensive v0.3.0 test suite (`tests/v03_features.cpp`) and incremental ECS benchmark (`benchmarks/v03_incremental_bench.cpp`).
+
 ## [0.2.0] - 2026-12-21
 
 Performance, query ergonomics, and deferred structural mutation upgrade.

@@ -121,8 +121,8 @@ A runnable tour of the ergonomic surface lives in
 - **Entity** — strong-typed, generation-based handle with dangling-handle safety
   (`Entity::Null`, `IsAlive`, automatic slot recycling with generation bumps).
 - **Component** — declare a component with the macro or specialize `ekit::IsComponent<T>` for an external type. `RegisterComponent<T>()` uses dense archetype columns for trivially copyable types. `RegisterSparseComponent<T>()` uses per-type paged storage and supports owning components.
-- **World** — entity `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`, component `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / ClearComponent / TrimExcess / GetStorageStatistics`, named entities, batch registration, `ClearAll`.
-- **Query** — fluent queries with `Where / With / WithAny / Without / Optional / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce`,
+- **World** — entity `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`, component `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / Edit / ClearComponent / TrimExcess / GetStorageStatistics`, zero-size tags (`EKIT_TAG`, `RegisterTag / RegisterSparseTag / AddTag / RemoveTag / HasTag`), opt-in change/removal tracking (`EnableChangeTracking / MarkChanged / DidChange / Removed`), enableable components (`EKIT_ENABLEABLE`, `Enable / Disable / SetEnabled / IsEnabled`), world resources (`EKIT_RESOURCE`, `RegisterResource / GetResource / TryGetResource / SetResource / RemoveResource`), `GetStatistics`, named entities, batch registration, `ClearAll`.
+- **Query** — fluent queries with `Where / With / WithAny / WithTag / Without / WithoutTag / Optional / Changed / Enabled / Disabled / IncludeDisabled / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce`,
   iterating the smallest matching storage with O(1) / O(archetypes) fast paths:
   ```cpp
   world.Query<Position, Velocity>()
@@ -147,8 +147,8 @@ A runnable tour of the ergonomic surface lives in
   world.Query<Position, Velocity>()
        .ForEachParallel(pool, [](Position& p, Velocity& v) { p.x += v.vx; });
   ```
-- **System & Scheduler** — systems declare `Reads` / `Writes`; the scheduler builds a
-  dependency DAG and executes independent systems in parallel on an internal thread pool:
+- **System & Scheduler** — systems declare `Reads` / `Writes` and optional `ReadResources` / `WriteResources`; the scheduler builds a
+  unified component + resource dependency DAG and executes independent systems in parallel on an internal thread pool. Reactive systems declare `Observe` + `OnAdded / OnChanged / OnRemoved` via `Scheduler::AddReactiveSystem`:
   ```cpp
   struct GravitySystem {
       using Writes = ekit::TypeList<Velocity>;
@@ -166,7 +166,7 @@ A runnable tour of the ergonomic surface lives in
   The default ordering runs producers before consumers. Systems that both update a component
   run in registration order when their other dependencies permit it. Contradictory dataflow raises an exception.
   Use `Scheduler(4, ScheduleOrder::Registration)` to order all conflicting accesses by registration.
-- **Event** — `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)` (RAII) / `world.Emit<T>(args...)` with allocation-free intrusive-list unsubscribe:
+- **Event & Reactive Observer** — `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)` (RAII) / `world.Emit<T>(args...)` with allocation-free intrusive-list unsubscribe, thread-safe deferred `Enqueue<T>` / `FlushEvents<T>`, and deduplicating `world.Observe<T>().OnAdd().OnUpdate().OnRemove()`:
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };
   auto sub = world.SubscribeScoped<HitEvent>(
@@ -306,7 +306,9 @@ Sequential updates and frequent changes in component membership favor different 
 
 ## Build and test
 
-Both Release test executables passed ten consecutive runs. Each run of the main suite executed 107 cases and passed 628,852 checks (including 105,000 randomized ECS consistency operations across three seeds). The allocation-failure suite executed four cases and passed 167 checks per run.
+Both Release test executables passed ten consecutive runs. Each run of the main suite executed 112 cases and passed 628,968 checks (including 105,000 randomized ECS consistency operations across three seeds). The allocation-failure suite executed four cases and passed 167 checks per run.
+
+- v0.3.0 tests cover zero-size dense & sparse tags (`EKIT_TAG`, `WithTag`/`WithoutTag`), opt-in change & removal tracking (`EnableChangeTracking`, `Edit<T>`, `Changed<T>`, `Removed<T>`), enableable components (`EKIT_ENABLEABLE`, `IncludeDisabled`, `Enabled`/`Disabled`), world resources (`EKIT_RESOURCE`) with Scheduler `ReadResources`/`WriteResources` dependency & cycle analysis, thread-safe deferred events (`Enqueue`/`FlushEvents`), reactive observers & `ReactiveSystem`, and `World::GetStatistics()`.
 
 - v0.2.0 tests cover bulk entity creation/destruction (`CreateMany`, `DestroyMany`, `CreateWith`, `CreateManyWith`), `AddRange`/`RemoveRange`, low- and high-coverage sparse `ClearComponent`, `TrimExcess`, `WithAny`, `Skip`/`Take`, `Any`/`Empty`/`FirstOrNull`, `CopyEntitiesTo`, `Compile`, `Sum`/`Min`/`Max`/`Reduce`, `SubscribeScoped`, dynamic topological scheduling, `CommandBuffer` (serial, deferred, parallel, error recovery), and a multi-seed reference-model consistency oracle.
 - Scene integration tests cover lifecycle ordering, disconnected handlers, stable sparse addresses, stale picking IDs and deferred structural edits.

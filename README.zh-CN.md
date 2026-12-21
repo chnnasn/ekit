@@ -108,8 +108,8 @@ world.Query<Position, Velocity>()
 
 - **实体（Entity）**：强类型、带世代编号的句柄，可安全处理失效句柄（`Entity::Null`、`IsAlive`，槽位回收时自动递增世代编号）。
 - **组件（Component）** 可通过宏声明或为外部类型特化 `ekit::IsComponent<T>`。`RegisterComponent<T>()` 将平凡可复制类型放入密集原型列；`RegisterSparseComponent<T>()` 使用按类型分页的稀疏存储，也支持持有资源的组件。
-- **世界（World）**：实体 `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`、组件 `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / ClearComponent / TrimExcess / GetStorageStatistics`、命名实体、批量注册和 `ClearAll`。
-- **查询（Query）**：支持 `Where / With / WithAny / Without / Optional / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce` 的流畅查询，并具备 O(1) / O(Archetype 数) 快速路径：
+- **世界（World）**：实体 `Create / CreateMany / CreateWith / CreateManyWith / Destroy / DestroyMany`、组件 `Add / Emplace / AddRange / Set / AddOrReplace / Get / TryGet / Has / HasAll / HasAny / Remove / RemoveRange / Patch / Edit / ClearComponent / TrimExcess / GetStorageStatistics`、零大小标签（`EKIT_TAG`、`RegisterTag / RegisterSparseTag / AddTag / RemoveTag / HasTag`）、按需变更/删除追踪（`EnableChangeTracking / MarkChanged / DidChange / Removed`）、可启停组件（`EKIT_ENABLEABLE`、`Enable / Disable / SetEnabled / IsEnabled`）、全局资源（`EKIT_RESOURCE`、`RegisterResource / GetResource / TryGetResource / SetResource / RemoveResource`）、`GetStatistics`、命名实体、批量注册和 `ClearAll`。
+- **查询（Query）**：支持 `Where / With / WithAny / WithTag / Without / WithoutTag / Optional / Changed / Enabled / Disabled / IncludeDisabled / Skip / Take / Compile / ForEach / Count / Any / Empty / FirstOrNull / ToEntities / CopyEntitiesTo / Sum / Min / Max / Reduce` 的流畅查询，并具备 O(1) / O(Archetype 数) 快速路径：
   ```cpp
   world.Query<Position, Velocity>()
        .With<Renderable>()
@@ -131,7 +131,7 @@ world.Query<Position, Velocity>()
   world.Query<Position, Velocity>()
        .ForEachParallel(pool, [](Position& p, Velocity& v) { p.x += v.vx; });
   ```
-- **系统与调度器（System & Scheduler）**：系统声明 `Reads` / `Writes`；调度器构建依赖 DAG，并通过内部线程池并行执行相互独立的系统：
+- **系统与调度器（System & Scheduler）**：系统声明 `Reads` / `Writes` 以及可选的 `ReadResources` / `WriteResources`；调度器构建统一的组件+资源依赖 DAG，并通过内部线程池并行执行相互独立的系统；支持通过 `Scheduler::AddReactiveSystem` 注册声明 `Observe` 与 `OnAdded / OnChanged / OnRemoved` 的响应式系统：
   ```cpp
   struct GravitySystem {
       using Writes = ekit::TypeList<Velocity>;
@@ -148,7 +148,7 @@ world.Query<Position, Velocity>()
   系统至少声明 `Reads` 或 `Writes` 之一。不访问组件的系统可声明 `using Reads = ekit::TypeList<>`。
   默认按数据依赖执行，生产者先于消费者。两个系统都更新同一组件时，在其他依赖允许的情况下按注册顺序串行执行。
   矛盾的数据流会抛出异常。若需要按注册顺序处理所有读写冲突，使用 `Scheduler(4, ScheduleOrder::Registration)`。
-- **事件（Event）**：使用 `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)`（RAII）/ `world.Emit<T>(args...)`，内部采用侵入式空闲链表实现无分配退订：
+- **事件与响应式观察者（Event & Observer）**：支持 `world.Subscribe<T>(handler)` / `world.SubscribeScoped<T>(handler)`（RAII）/ `world.Emit<T>(args...)`（侵入式空闲链表无分配退订）、线程安全延迟事件 `Enqueue<T>` / `FlushEvents<T>`，以及自动去重的 `world.Observe<T>().OnAdd().OnUpdate().OnRemove()`：
   ```cpp
   struct HitEvent { int damage; ekit::Entity target; };
   auto sub = world.SubscribeScoped<HitEvent>(
@@ -280,7 +280,9 @@ powershell -ExecutionPolicy Bypass -File examples/boids/render.ps1 -Fps 30   # -
 
 ## 构建与测试
 
-两个 Release 测试程序各连续通过 10 次。常规套件含 107 个用例，单次执行通过 628,852 项检查（含 3 组随机种子共 105,000 次随机操作一致性验证）。分配失败套件含 4 个用例，单次执行通过 167 项检查。
+两个 Release 测试程序各连续通过 10 次。常规套件含 112 个用例，单次执行通过 628,968 项检查（含 3 组随机种子共 105,000 次随机操作一致性验证）。分配失败套件含 4 个用例，单次执行通过 167 项检查。
+
+- v0.3.0 测试覆盖零大小密集/稀疏标签（`EKIT_TAG`、`WithTag`/`WithoutTag`）、按需变更与删除追踪（`EnableChangeTracking`、`Edit<T>`、`Changed<T>`、`Removed<T>`）、可启停组件（`EKIT_ENABLEABLE`、`IncludeDisabled`、`Enabled`/`Disabled`）、全局资源（`EKIT_RESOURCE`）与调度器 `ReadResources`/`WriteResources` 依赖及环检测、线程安全延迟事件（`Enqueue`/`FlushEvents`）、响应式观察者与 `ReactiveSystem`，以及 `World::GetStatistics()`。
 
 - v0.2.0 测试覆盖批量实体创建/销毁（`CreateMany`、`DestroyMany`、`CreateWith`、`CreateManyWith`）、`AddRange`/`RemoveRange`、低/高覆盖率稀疏 `ClearComponent`、`TrimExcess`、`WithAny`、`Skip`/`Take`、`Any`/`Empty`/`FirstOrNull`、`CopyEntitiesTo`、`Compile`、`Sum`/`Min`/`Max`/`Reduce`、`SubscribeScoped`、动态拓扑调度、`CommandBuffer`（串行/延迟实体/并行/异常恢复）及参考模型随机一致性校验。
 - 场景接入测试覆盖生命周期顺序、取消订阅、稀疏组件地址稳定性、过期拾取 ID 和延迟结构修改。
