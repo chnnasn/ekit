@@ -11,6 +11,7 @@
 #include "ekit/parallel.hpp"
 #include "ekit/query.hpp"
 #include "ekit/world.hpp"
+#include "ekit/command_buffer.hpp"
 #include "ekit/picking.hpp"
 #include "ekit/system.hpp"
 #include "ekit/scheduler.hpp"
