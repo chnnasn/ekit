@@ -21,6 +21,8 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <memory_resource>
+#include <new>
 #include <optional>
 #include <span>
 #include <typeindex>
@@ -276,6 +278,13 @@ public:
     }
     void ResetDisabledCount() noexcept { disabled_count_ = 0; }
 
+    std::size_t MemoryBytes() const noexcept {
+        return sizeof(*this) + words_.capacity() * sizeof(std::uint64_t);
+    }
+    std::size_t UsedMemoryBytes() const noexcept {
+        return sizeof(*this) + words_.size() * sizeof(std::uint64_t);
+    }
+
 private:
     std::vector<std::uint64_t> words_;
     std::size_t disabled_count_ = 0;
@@ -344,6 +353,20 @@ struct ComponentChangeTracker {
                            }),
             removals.end());
     }
+
+    std::size_t MemoryBytes() const noexcept {
+        return sizeof(*this) +
+               entity_versions.capacity() * sizeof(ChangeVersion) +
+               archetype_versions.capacity() * sizeof(ChangeVersion) +
+               removals.capacity() * sizeof(RemovalRecord);
+    }
+
+    std::size_t UsedMemoryBytes() const noexcept {
+        return sizeof(*this) +
+               entity_versions.size() * sizeof(ChangeVersion) +
+               archetype_versions.size() * sizeof(ChangeVersion) +
+               removals.size() * sizeof(RemovalRecord);
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -367,8 +390,10 @@ struct ComponentInfo {
 class AlignedBytes {
 public:
     AlignedBytes() = default;
-    explicit AlignedBytes(std::size_t align) noexcept
-        : align_((align == 0) ? alignof(std::max_align_t) : align) {}
+    explicit AlignedBytes(std::size_t align,
+                          std::pmr::memory_resource* resource = nullptr) noexcept
+        : align_((align == 0) ? alignof(std::max_align_t) : align),
+          resource_(resource) {}
 
     ~AlignedBytes() {
         Release();
@@ -448,14 +473,23 @@ public:
 
 private:
     void Reallocate(std::size_t capacity) {
-        std::byte* fresh = static_cast<std::byte*>(::operator new(capacity, std::align_val_t(align_)));
+        std::byte* fresh = nullptr;
+        if (resource_ != nullptr) {
+            fresh = static_cast<std::byte*>(resource_->allocate(capacity, align_));
+        } else {
+            fresh = static_cast<std::byte*>(::operator new(capacity, std::align_val_t(align_)));
+        }
         if (size_ != 0) {
             std::memcpy(fresh, data_, size_);
         }
         // Only swap the buffer: size_ must survive the reallocation, or
         // Resize would misclassify existing bytes as newly appended.
         if (data_ != nullptr) {
-            ::operator delete(data_, std::align_val_t(align_));
+            if (resource_ != nullptr) {
+                resource_->deallocate(data_, capacity_, align_);
+            } else {
+                ::operator delete(data_, std::align_val_t(align_));
+            }
         }
         data_ = fresh;
         capacity_ = capacity;
@@ -463,7 +497,11 @@ private:
 
     void Release() noexcept {
         if (data_ != nullptr) {
-            ::operator delete(data_, std::align_val_t(align_));
+            if (resource_ != nullptr) {
+                resource_->deallocate(data_, capacity_, align_);
+            } else {
+                ::operator delete(data_, std::align_val_t(align_));
+            }
             data_ = nullptr;
             capacity_ = 0;
             size_ = 0;
@@ -475,12 +513,14 @@ private:
         std::swap(size_, other.size_);
         std::swap(capacity_, other.capacity_);
         std::swap(align_, other.align_);
+        std::swap(resource_, other.resource_);
     }
 
     std::byte* data_ = nullptr;
     std::size_t size_ = 0;
     std::size_t capacity_ = 0;
     std::size_t align_ = alignof(std::max_align_t);
+    std::pmr::memory_resource* resource_ = nullptr;
 };
 
 // An archetype holds every entity that shares the exact same component set.
