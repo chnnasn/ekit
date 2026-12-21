@@ -28,6 +28,7 @@
 #include "query.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstdint>
@@ -46,10 +47,15 @@
 
 namespace ekit {
 
-// Storage backend for a component type.
-enum class StorageKind { Dense, Sparse, Unregistered };
-
 class World;
+class CommandBuffer;
+
+struct WorldVersions {
+    std::uint64_t registration = 0;
+    std::uint64_t archetype = 0;
+    std::uint64_t structural = 0;
+    std::uint64_t change = 0;
+};
 
 // ---------------------------------------------------------------------------
 // Event subscriptions
@@ -57,22 +63,32 @@ class World;
 
 namespace detail {
 
+template<typename... Ts>
+struct AreDistinct : std::true_type {};
+
+template<typename T, typename... Rest>
+struct AreDistinct<T, Rest...>
+    : std::bool_constant<((!std::is_same_v<T, Rest>) && ...) && AreDistinct<Rest...>::value> {};
+
 struct HandlerSlot {
     std::function<void(const void*)> fn;
     std::uint32_t generation = 0; // bumped every time the slot is reused
+    std::size_t next_free = kNpos;
     bool alive = false;
 };
 
 // The event bus is owned by the World through a shared_ptr and referenced
 // weakly by every EventSubscription, which removes the dangling-World hazard.
-// Unsubscribed slots are recycled through a per-event free list (generation
-// bumped on reuse) so long-lived worlds with heavy subscribe/unsubscribe churn
-// do not grow their slot containers monotonically.
+// Unsubscribed slots are recycled through an intrusive per-event free list
+// (generation bumped on reuse) so Unsubscribe never allocates.
 class EventBus {
 public:
     struct Sink {
         std::deque<HandlerSlot> slots;
-        std::vector<std::size_t> free;
+        std::size_t free_head = kNpos;
+        std::size_t pending_free_head = kNpos;
+        Sink* next_pending_sink = nullptr;
+        bool in_pending_list = false;
         std::size_t active = 0;
         bool is_destroy = false;
         std::size_t id = 0;
@@ -90,27 +106,27 @@ public:
                                                     std::function<void(const void*)> fn) {
         auto& sink = GetSink(event_id);
         auto& slots = sink.slots;
-        auto& free = sink.free;
         std::size_t index = slots.size();
         // Do not reuse free slots while an Emit is active: reusing a slot at
         // index < count could overwrite a handler or fire the newly subscribed
         // handler during the already-running Emit.
-        if (emit_depth_ == 0 && !free.empty()) {
-            index = free.back();
-            free.pop_back();
+        if (emit_depth_.load(std::memory_order_relaxed) == 0 && sink.free_head != kNpos) {
+            index = sink.free_head;
             HandlerSlot& slot = slots[index];
+            sink.free_head = slot.next_free;
+            slot.next_free = kNpos;
             slot.fn = std::move(fn);
             slot.alive = true;
             slot.generation += 1;
         } else {
-            slots.push_back(HandlerSlot{std::move(fn), 0, true});
+            slots.push_back(HandlerSlot{std::move(fn), 0, kNpos, true});
         }
         ++sink.active;
         if (sink.is_destroy) ++destroy_listeners_;
         return {index, slots[index].generation};
     }
 
-    void Unsubscribe(std::size_t event_id, std::size_t index, std::uint32_t generation) {
+    void Unsubscribe(std::size_t event_id, std::size_t index, std::uint32_t generation) noexcept {
         auto it = sinks_.find(event_id);
         if (it == sinks_.end()) {
             return;
@@ -125,15 +141,22 @@ public:
             slot.alive = false;
             --sink.active;
             if (sink.is_destroy) --destroy_listeners_;
-            if (emit_depth_ == 0) {
-                // Destroy the callable outside the slot before recycling it.
+            if (emit_depth_.load(std::memory_order_relaxed) == 0) {
+                // Destroy the callable outside the slot before linking onto free_head.
                 auto fn = std::move(slot.fn);
                 fn = nullptr;
-                sink.free.push_back(index);
+                slot.next_free = sink.free_head;
+                sink.free_head = index;
             } else {
                 // Defer callable destruction and slot recycling until the
-                // outermost Emit exits, since this handler may be running.
-                pending_free_.emplace_back(event_id, index);
+                // outermost Emit exits, using an intrusive list (zero allocations).
+                slot.next_free = sink.pending_free_head;
+                sink.pending_free_head = index;
+                if (!sink.in_pending_list) {
+                    sink.in_pending_list = true;
+                    sink.next_pending_sink = pending_sinks_head_;
+                    pending_sinks_head_ = &sink;
+                }
             }
         }
     }
@@ -157,12 +180,12 @@ public:
         struct EmitGuard {
             EventBus* bus;
             ~EmitGuard() {
-                if (--bus->emit_depth_ == 0) {
+                if (bus->emit_depth_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
                     bus->FlushPendingFree();
                 }
             }
         };
-        ++emit_depth_;
+        emit_depth_.fetch_add(1, std::memory_order_relaxed);
         EmitGuard guard{this};
 
         // Keep a reference to the deque (unordered_map references survive
@@ -179,26 +202,27 @@ public:
     }
 
 private:
-    void FlushPendingFree() {
-        while (!pending_free_.empty()) {
-            auto batch = std::move(pending_free_);
-            pending_free_.clear();
-            for (const auto& [event_id, index] : batch) {
-                auto it = sinks_.find(event_id);
-                if (it == sinks_.end() || index >= it->second.slots.size()) {
-                    continue;
-                }
-                auto& sink = it->second;
-                auto fn = std::move(sink.slots[index].fn);
+    void FlushPendingFree() noexcept {
+        while (pending_sinks_head_ != nullptr) {
+            Sink* sink = pending_sinks_head_;
+            pending_sinks_head_ = sink->next_pending_sink;
+            sink->next_pending_sink = nullptr;
+            sink->in_pending_list = false;
+            while (sink->pending_free_head != kNpos) {
+                const std::size_t idx = sink->pending_free_head;
+                sink->pending_free_head = sink->slots[idx].next_free;
+                sink->slots[idx].next_free = kNpos;
+                auto fn = std::move(sink->slots[idx].fn);
                 fn = nullptr;
-                sink.free.push_back(index);
+                sink->slots[idx].next_free = sink->free_head;
+                sink->free_head = idx;
             }
         }
     }
 
     std::unordered_map<std::size_t, Sink> sinks_;
     std::size_t destroy_listeners_ = 0;
-    std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
+    Sink* pending_sinks_head_ = nullptr;
     // Parallel updates may publish to a fixed set of handlers. Connecting and
     // disconnecting still require exclusive access to the World.
     std::atomic<std::size_t> emit_depth_{0};
@@ -220,7 +244,7 @@ public:
 
     // Cancels the subscription. Safe to call multiple times and safe to call
     // after the World was destroyed (becomes a no-op).
-    void Unsubscribe();
+    void Unsubscribe() noexcept;
 
     // True while the handler is still subscribed and the World is alive.
     bool IsValid() const {
@@ -244,14 +268,57 @@ private:
     std::uint32_t generation_ = 0;
 };
 
+// RAII subscription handle that automatically disconnects on destruction.
+class ScopedEventSubscription {
+public:
+    ScopedEventSubscription() = default;
+    explicit ScopedEventSubscription(EventSubscription subscription) noexcept
+        : subscription_(std::move(subscription)) {}
+
+    ~ScopedEventSubscription() {
+        subscription_.Unsubscribe();
+    }
+
+    ScopedEventSubscription(const ScopedEventSubscription&) = delete;
+    ScopedEventSubscription& operator=(const ScopedEventSubscription&) = delete;
+
+    ScopedEventSubscription(ScopedEventSubscription&& other) noexcept
+        : subscription_(std::exchange(other.subscription_, EventSubscription{})) {}
+
+    ScopedEventSubscription& operator=(ScopedEventSubscription&& other) noexcept {
+        if (this != &other) {
+            subscription_.Unsubscribe();
+            subscription_ = std::exchange(other.subscription_, EventSubscription{});
+        }
+        return *this;
+    }
+
+    void Unsubscribe() noexcept {
+        subscription_.Unsubscribe();
+    }
+
+    bool IsValid() const {
+        return subscription_.IsValid();
+    }
+
+    // Releases ownership and returns the underlying manual EventSubscription.
+    EventSubscription Release() noexcept {
+        return std::exchange(subscription_, EventSubscription{});
+    }
+
+private:
+    EventSubscription subscription_;
+};
+
 
 // ---------------------------------------------------------------------------
 // World
 // ---------------------------------------------------------------------------
 
 class World {
-    template<typename, typename, typename, typename, typename>
+    template<typename, typename, typename, typename, typename, typename>
     friend class Query;
+    friend class CommandBuffer;
 
     // One guard per traversal, including its parallel work and nested queries.
     // Structural writes still require external synchronization between threads.
@@ -376,6 +443,7 @@ public:
             entity_archetype_[index] = aid;
             entity_row_[index] = row;
             ++alive_count_;
+            ++versions_.structural;
             return entity;
         }
 
@@ -401,7 +469,207 @@ public:
             throw;
         }
         ++alive_count_;
+        ++versions_.structural;
         return entity;
+    }
+
+    // Creates `out.size()` entities in one reservation pass directly into the
+    // empty archetype. Strong exception safety: if allocation fails, no entity
+    // is created.
+    void CreateMany(std::span<Entity> out) {
+        RequireStructuralAccess();
+        const std::size_t count = out.size();
+        if (count == 0) {
+            return;
+        }
+        const auto aid = EmptyArchetypeId();
+        AllocateEntitySlots(aid, out);
+    }
+
+    std::vector<Entity> CreateMany(std::size_t count) {
+        std::vector<Entity> result(count);
+        CreateMany(std::span<Entity>(result));
+        return result;
+    }
+
+    // Creates one entity and initializes all supplied components in a single
+    // dense archetype placement (no intermediate migrations).
+    template<typename... Ts>
+    Entity CreateWith(Ts&&... components) {
+        static_assert(sizeof...(Ts) > 0, "ekit: CreateWith requires at least one component.");
+        static_assert((IsComponent<std::decay_t<Ts>>::value && ...),
+                      "ekit: every type passed to CreateWith must be declared as a component.");
+        static_assert(detail::AreDistinct<std::decay_t<Ts>...>::value,
+                      "ekit: CreateWith cannot accept duplicate component types.");
+        RequireStructuralAccess();
+
+        const std::array<ComponentTypeId, sizeof...(Ts)> ids = {
+            GetComponentTypeId<std::decay_t<Ts>>()...
+        };
+        transition_scratch_.clear();
+        for (ComponentTypeId id : ids) {
+            if (!IsSparseId(id)) {
+                transition_scratch_.push_back(id);
+            }
+        }
+        std::sort(transition_scratch_.begin(), transition_scratch_.end());
+        const std::size_t target_aid =
+            transition_scratch_.empty() ? EmptyArchetypeId() : GetOrCreateArchetype(transition_scratch_);
+
+        std::array<Entity, 1> slot_buf{Entity::Null};
+        AllocateEntitySlots(target_aid, slot_buf);
+        const Entity entity = slot_buf[0];
+
+        const EntityId index = entity.GetIndex();
+        Archetype& target = *archetypes_[target_aid];
+        const std::size_t row = entity_row_[index];
+
+        std::array<ComponentTypeId, sizeof...(Ts)> added_sparse{};
+        std::size_t added_sparse_count = 0;
+        try {
+            std::size_t arg_idx = 0;
+            auto install = [&](auto&& value) {
+                using Comp = std::decay_t<decltype(value)>;
+                const ComponentTypeId id = ids[arg_idx++];
+                if (IsSparseId(id)) {
+                    SparseStorageAt<Comp>(id).Emplace(index, std::forward<decltype(value)>(value));
+                    SetSparseBit(index, id);
+                    added_sparse[added_sparse_count++] = id;
+                } else {
+                    const std::size_t col = static_cast<std::size_t>(target.ColumnIndex(id));
+                    Comp tmp(std::forward<decltype(value)>(value));
+                    target.Write<Comp>(col, row, tmp);
+                }
+            };
+            (install(std::forward<Ts>(components)), ...);
+        } catch (...) {
+            for (std::size_t i = 0; i < added_sparse_count; ++i) {
+                const ComponentTypeId sid = added_sparse[i];
+                sparse_storages_[sid]->TryRemove(index);
+                ClearSparseBit(index, sid);
+            }
+            EraseFromArchetype(target_aid, row);
+            const auto generation = static_cast<EntityGeneration>(entity.GetGeneration() + 1);
+            entities_[index] = Entity(0, generation);
+            alive_[index] = 0;
+            --alive_count_;
+            if (generation != 0) {
+                free_list_.push_back(index);
+            }
+            throw;
+        }
+
+        for (ComponentTypeId id : ids) {
+            Notify(construct_signals_, id, entity);
+        }
+        return entity;
+    }
+
+    // Batch-creates `out.size()` entities directly into the target dense
+    // archetype, default-initializes all Ts..., and invokes `init` per entity.
+    template<typename... Ts, typename F>
+    void CreateManyWith(std::span<Entity> out, F&& init) {
+        static_assert(sizeof...(Ts) > 0, "ekit: CreateManyWith requires at least one component.");
+        static_assert((IsComponent<std::remove_cvref_t<Ts>>::value && ...),
+                      "ekit: every type passed to CreateManyWith must be declared as a component.");
+        static_assert(detail::AreDistinct<std::remove_cvref_t<Ts>...>::value,
+                      "ekit: CreateManyWith cannot accept duplicate component types.");
+        static_assert((std::is_default_constructible_v<std::remove_cvref_t<Ts>> && ...),
+                      "ekit: CreateManyWith requires default-constructible components.");
+        RequireStructuralAccess();
+
+        const std::array<ComponentTypeId, sizeof...(Ts)> ids = {
+            GetComponentTypeId<std::remove_cvref_t<Ts>>()...
+        };
+        std::vector<ComponentTypeId> dense_ids;
+        dense_ids.reserve(sizeof...(Ts));
+        for (ComponentTypeId id : ids) {
+            if (!IsSparseId(id)) {
+                dense_ids.push_back(id);
+            }
+        }
+        std::sort(dense_ids.begin(), dense_ids.end());
+        const std::size_t target_aid =
+            dense_ids.empty() ? EmptyArchetypeId() : GetOrCreateArchetype(dense_ids);
+
+        const std::size_t count = out.size();
+        if (count == 0) {
+            return;
+        }
+
+        const std::size_t reused = (std::min)(count, free_list_.size());
+        const std::size_t new_entity_capacity = entities_.size() + (count - reused);
+        auto reserve_sparse = [&]<typename Comp>(std::type_identity<Comp>) {
+            const ComponentTypeId id = GetComponentTypeId<Comp>();
+            if (IsSparseId(id)) {
+                auto& storage = SparseStorageAt<Comp>(id);
+                storage.Reserve(storage.Size() + count, new_entity_capacity);
+            }
+        };
+        (reserve_sparse(std::type_identity<std::remove_cvref_t<Ts>>{}), ...);
+
+        const std::size_t start_row = archetypes_[target_aid]->RowCount();
+        AllocateEntitySlots(target_aid, out);
+        Archetype& target = *archetypes_[target_aid];
+
+        auto get_col = [&]<typename Comp>(std::type_identity<Comp>) -> std::ptrdiff_t {
+            const ComponentTypeId id = GetComponentTypeId<Comp>();
+            return IsSparseId(id) ? -1 : target.ColumnIndex(id);
+        };
+        const std::array<std::ptrdiff_t, sizeof...(Ts)> dense_cols = {
+            get_col(std::type_identity<std::remove_cvref_t<Ts>>{})...
+        };
+
+        for (std::size_t i = 0; i < count; ++i) {
+            const Entity e = out[i];
+            const EntityId index = e.GetIndex();
+            const std::size_t row = start_row + i;
+
+            std::size_t k = 0;
+            auto init_comp = [&]<typename Comp>(std::type_identity<Comp>) -> Comp& {
+                const std::size_t slot = k++;
+                const ComponentTypeId id = ids[slot];
+                if (dense_cols[slot] < 0) {
+                    Comp& ref = SparseStorageAt<Comp>(id).Emplace(index);
+                    SetSparseBit(index, id);
+                    return ref;
+                }
+                Comp* ptr = target.Column<Comp>(static_cast<std::size_t>(dense_cols[slot])) + row;
+                *ptr = Comp{};
+                return *ptr;
+            };
+
+            auto refs = std::tuple<std::remove_cvref_t<Ts>&...>{
+                init_comp(std::type_identity<std::remove_cvref_t<Ts>>{})...
+            };
+
+            std::apply([&](auto&... args) {
+                if constexpr (std::is_invocable_v<F&, Entity, std::remove_cvref_t<Ts>&...>) {
+                    init(e, args...);
+                } else if constexpr (std::is_invocable_v<F&, std::remove_cvref_t<Ts>&...>) {
+                    init(args...);
+                } else {
+                    static_assert(detail::AlwaysFalse<F>::value,
+                                  "ekit: CreateManyWith initializer must accept (Entity, Ts&...) or (Ts&...).");
+                }
+            }, refs);
+
+            for (ComponentTypeId id : ids) {
+                Notify(construct_signals_, id, e);
+            }
+        }
+    }
+
+    template<typename... Ts, typename F>
+    std::vector<Entity> CreateManyWith(std::size_t count, F&& init) {
+        std::vector<Entity> result(count);
+        CreateManyWith<Ts...>(std::span<Entity>(result), std::forward<F>(init));
+        return result;
+    }
+
+    template<typename... Ts>
+    std::vector<Entity> CreateManyWith(std::size_t count) {
+        return CreateManyWith<Ts...>(count, [](std::remove_cvref_t<Ts>&...) {});
     }
 
     Entity Create(std::string_view name) {
@@ -454,8 +722,20 @@ public:
         entities_[index] = Entity(0, generation);
         alive_[index] = 0;
         --alive_count_;
+        ++versions_.structural;
         if (generation != 0) {
             free_list_.push_back(index);
+        }
+    }
+
+    void DestroyMany(std::span<const Entity> targets) {
+        RequireStructuralAccess();
+        if (targets.empty()) {
+            return;
+        }
+        free_list_.reserve(free_list_.size() + (std::min)(targets.size(), alive_count_));
+        for (Entity e : targets) {
+            Destroy(e);
         }
     }
 
@@ -593,6 +873,188 @@ public:
     template<typename T, typename... Args>
     T& Emplace(Entity e, Args&&... args) {
         return Add<T>(e, std::forward<Args>(args)...);
+    }
+
+    // Adds multiple components to an existing entity in a single dense
+    // archetype transition.
+    template<typename... Ts>
+    std::tuple<std::decay_t<Ts>&...> AddRange(Entity e, Ts&&... components) {
+        static_assert(sizeof...(Ts) > 0, "ekit: AddRange requires at least one component.");
+        static_assert((IsComponent<std::decay_t<Ts>>::value && ...),
+                      "ekit: every type passed to AddRange must be declared as a component.");
+        static_assert(detail::AreDistinct<std::decay_t<Ts>...>::value,
+                      "ekit: AddRange cannot accept duplicate component types.");
+        RequireAlive(e);
+        RequireStructuralAccess();
+
+        const EntityId index = e.GetIndex();
+        const std::array<ComponentTypeId, sizeof...(Ts)> ids = {
+            GetComponentTypeId<std::decay_t<Ts>>()...
+        };
+        for (ComponentTypeId id : ids) {
+            if (HasId(index, id)) {
+                throw EkitException("ekit: component already present on this entity.");
+            }
+        }
+
+        std::array<ComponentTypeId, sizeof...(Ts)> added_sparse{};
+        std::size_t added_sparse_count = 0;
+        std::array<ComponentTypeId, sizeof...(Ts)> new_dense_ids{};
+        std::size_t new_dense_count = 0;
+
+        auto values = std::tuple<std::decay_t<Ts>...>(std::forward<Ts>(components)...);
+
+        try {
+            std::size_t k = 0;
+            std::apply([&](auto&... val) {
+                auto handle = [&](auto& v) {
+                    using Comp = std::decay_t<decltype(v)>;
+                    const ComponentTypeId id = ids[k++];
+                    if (IsSparseId(id)) {
+                        SparseStorageAt<Comp>(id).Emplace(index, std::move(v));
+                        SetSparseBit(index, id);
+                        added_sparse[added_sparse_count++] = id;
+                    } else {
+                        new_dense_ids[new_dense_count++] = id;
+                    }
+                };
+                (handle(val), ...);
+            }, values);
+
+            if (new_dense_count != 0) {
+                const std::size_t from_aid = entity_archetype_[index];
+                const std::size_t from_row = entity_row_[index];
+                Archetype& from = *archetypes_[from_aid];
+
+                transition_scratch_.assign(from.types.begin(), from.types.end());
+                transition_scratch_.insert(transition_scratch_.end(),
+                                           new_dense_ids.begin(),
+                                           new_dense_ids.begin() + new_dense_count);
+                std::sort(transition_scratch_.begin(), transition_scratch_.end());
+                const std::size_t to_aid = GetOrCreateArchetype(transition_scratch_);
+                Archetype& to = *archetypes_[to_aid];
+
+                to.PushRow(index);
+                const std::size_t to_row = to.RowCount() - 1;
+                for (std::size_t col = 0; col < from.types.size(); ++col) {
+                    const std::ptrdiff_t dst = to.ColumnIndex(from.types[col]);
+                    std::memcpy(to.columns[static_cast<std::size_t>(dst)].Data() + to_row * from.sizes[col],
+                                from.columns[col].Data() + from_row * from.sizes[col],
+                                from.sizes[col]);
+                }
+
+                std::size_t wk = 0;
+                std::apply([&](const auto&... val) {
+                    auto write_dense = [&](const auto& v) {
+                        using Comp = std::decay_t<decltype(v)>;
+                        const ComponentTypeId id = ids[wk++];
+                        if (!IsSparseId(id)) {
+                            const std::size_t dst = static_cast<std::size_t>(to.ColumnIndex(id));
+                            to.Write<Comp>(dst, to_row, v);
+                        }
+                    };
+                    (write_dense(val), ...);
+                }, values);
+
+                EraseFromArchetype(from_aid, from_row);
+                entity_archetype_[index] = to_aid;
+                entity_row_[index] = to_row;
+            }
+        } catch (...) {
+            for (std::size_t i = 0; i < added_sparse_count; ++i) {
+                const ComponentTypeId sid = added_sparse[i];
+                sparse_storages_[sid]->TryRemove(index);
+                ClearSparseBit(index, sid);
+            }
+            throw;
+        }
+
+        ++versions_.structural;
+        for (ComponentTypeId id : ids) {
+            Notify(construct_signals_, id, e);
+        }
+
+        auto get_ref = [&]<typename Comp>(std::type_identity<Comp>) -> Comp& {
+            return Get<Comp>(e);
+        };
+        return std::tuple<std::decay_t<Ts>&...>{get_ref(std::type_identity<std::decay_t<Ts>>{})...};
+    }
+
+    // Removes multiple components from an entity in a single dense archetype
+    // transition. Returns the number of components that were present and removed.
+    template<typename... Ts>
+    std::size_t RemoveRange(Entity e) {
+        static_assert(sizeof...(Ts) > 0, "ekit: RemoveRange requires at least one component.");
+        static_assert((IsComponent<std::remove_cvref_t<Ts>>::value && ...),
+                      "ekit: every type passed to RemoveRange must be declared as a component.");
+        static_assert(detail::AreDistinct<std::remove_cvref_t<Ts>...>::value,
+                      "ekit: RemoveRange cannot accept duplicate component types.");
+        if (!IsAlive(e)) {
+            return 0;
+        }
+        const std::array<ComponentTypeId, sizeof...(Ts)> ids = {
+            GetComponentTypeId<std::remove_cvref_t<Ts>>()...
+        };
+        RequireStructuralAccess();
+
+        const EntityId index = e.GetIndex();
+        std::array<ComponentTypeId, sizeof...(Ts)> present_dense{};
+        std::size_t present_dense_count = 0;
+        std::array<ComponentTypeId, sizeof...(Ts)> present_sparse{};
+        std::size_t present_sparse_count = 0;
+        for (ComponentTypeId id : ids) {
+            if (!HasId(index, id)) continue;
+            if (IsSparseId(id)) present_sparse[present_sparse_count++] = id;
+            else present_dense[present_dense_count++] = id;
+        }
+        const std::size_t total_removed = present_dense_count + present_sparse_count;
+        if (total_removed == 0) {
+            return 0;
+        }
+
+        // Notify destroy observers while every component on the entity is still readable.
+        for (ComponentTypeId id : ids) {
+            if (HasId(index, id) && destroy_signals_.Has(id)) {
+                Notify(destroy_signals_, id, e);
+            }
+        }
+
+        for (std::size_t i = 0; i < present_sparse_count; ++i) {
+            const ComponentTypeId id = present_sparse[i];
+            sparse_storages_[id]->TryRemove(index);
+            ClearSparseBit(index, id);
+        }
+
+        if (present_dense_count != 0) {
+            const std::size_t from_aid = entity_archetype_[index];
+            const std::size_t from_row = entity_row_[index];
+            Archetype& from = *archetypes_[from_aid];
+
+            transition_scratch_.clear();
+            for (ComponentTypeId t : from.types) {
+                if (std::find(present_dense.begin(), present_dense.begin() + present_dense_count, t) ==
+                    present_dense.begin() + present_dense_count) {
+                    transition_scratch_.push_back(t);
+                }
+            }
+            const std::size_t to_aid = GetOrCreateArchetype(transition_scratch_);
+            Archetype& to = *archetypes_[to_aid];
+
+            to.PushRow(index);
+            const std::size_t to_row = to.RowCount() - 1;
+            for (std::size_t col = 0; col < to.types.size(); ++col) {
+                const std::ptrdiff_t src = from.ColumnIndex(to.types[col]);
+                std::memcpy(to.columns[col].Data() + to_row * to.sizes[col],
+                            from.columns[static_cast<std::size_t>(src)].Data() + from_row * to.sizes[col],
+                            to.sizes[col]);
+            }
+            EraseFromArchetype(from_aid, from_row);
+            entity_archetype_[index] = to_aid;
+            entity_row_[index] = to_row;
+        }
+
+        ++versions_.structural;
+        return total_removed;
     }
 
     template<typename T, typename... Args>
@@ -733,6 +1195,7 @@ public:
             }
             if (SparseStorageAt<T>(id).TryRemove(e.GetIndex())) {
                 ClearSparseBit(e.GetIndex(), id);
+                ++versions_.structural;
                 return true;
             }
             return false;
@@ -760,20 +1223,29 @@ public:
         const ComponentTypeId id = GetComponentTypeId<T>();
         RequireStructuralAccess();
         if (component_kinds_[id] == StorageKind::Sparse) {
+            auto& storage = SparseStorageAt<T>(id);
             if (destroy_signals_.Has(id)) {
-                for (auto index : sparse_storages_[id]->Entities()) {
+                for (auto index : storage.Entities()) {
                     Notify(destroy_signals_, id, entities_[index]);
                 }
             }
-            SparseStorageAt<T>(id).Clear();
-            // Clear the membership bit of every entity for this component.
+            // Clear only active holders when coverage is low; otherwise sweep.
             if (sparse_words_ != 0) {
                 const std::size_t w = static_cast<std::size_t>(id) / 64;
                 const std::uint64_t bit = std::uint64_t{1} << (id % 64);
-                for (std::size_t i = 0; i < entities_.size(); ++i) {
-                    entity_sparse_mask_[i * sparse_words_ + w] &= ~bit;
+                const auto& holders = storage.Entities();
+                if (holders.size() * 2 < entities_.size()) {
+                    for (EntityId idx : holders) {
+                        entity_sparse_mask_[static_cast<std::size_t>(idx) * sparse_words_ + w] &= ~bit;
+                    }
+                } else {
+                    for (std::size_t i = 0; i < entities_.size(); ++i) {
+                        entity_sparse_mask_[i * sparse_words_ + w] &= ~bit;
+                    }
                 }
             }
+            storage.Clear();
+            ++versions_.structural;
             return;
         }
         std::vector<EntityId> affected;
@@ -820,6 +1292,65 @@ public:
         name_to_entity_.clear();
         entity_to_name_.clear();
         std::fill(entity_sparse_mask_.begin(), entity_sparse_mask_.end(), 0);
+        ++versions_.structural;
+    }
+
+    template<typename T>
+    void TrimExcess() {
+        RequireStructuralAccess();
+        const ComponentTypeId id = GetComponentTypeId<T>();
+        if (IsSparseId(id)) {
+            sparse_storages_[id]->TrimExcess();
+            return;
+        }
+        for (auto& a : archetypes_) {
+            const std::ptrdiff_t col = a->ColumnIndex(id);
+            if (col >= 0) {
+                a->columns[static_cast<std::size_t>(col)].TrimExcess();
+            }
+        }
+    }
+
+    void TrimExcess() {
+        RequireStructuralAccess();
+        for (auto& a : archetypes_) {
+            a->TrimExcess();
+        }
+        for (auto& s : sparse_storages_) {
+            if (s) {
+                s->TrimExcess();
+            }
+        }
+    }
+
+    template<typename T>
+    StorageStatistics GetStorageStatistics() const {
+        StorageStatistics stats;
+        const ComponentTypeId id = ComponentTypeIdOf<T>();
+        if (id == kInvalidComponentTypeId || id >= component_kinds_.size() ||
+            component_kinds_[id] == StorageKind::Unregistered) {
+            return stats;
+        }
+        stats.kind = component_kinds_[id];
+        if (stats.kind == StorageKind::Sparse) {
+            const auto& s = *sparse_storages_[id];
+            stats.count = s.Size();
+            stats.capacity = s.Capacity();
+            stats.memory_bytes = s.MemoryBytes();
+            return stats;
+        }
+        const std::size_t elem_size = component_infos_[id].size;
+        for (const auto& a : archetypes_) {
+            const std::ptrdiff_t col = a->ColumnIndex(id);
+            if (col < 0) continue;
+            stats.count += a->RowCount();
+            const std::size_t bytes = a->columns[static_cast<std::size_t>(col)].Capacity();
+            stats.memory_bytes += bytes;
+            if (elem_size != 0) {
+                stats.capacity += bytes / elem_size;
+            }
+        }
+        return stats;
     }
 
     // =====================================================================
@@ -886,6 +1417,11 @@ public:
         return Query<Ts...>().Count();
     }
 
+    template<typename... Ts>
+    bool Any() const {
+        return Query<Ts...>().Any();
+    }
+
     // =====================================================================
     // Events
     // =====================================================================
@@ -899,6 +1435,11 @@ public:
             event_id,
             [h = std::forward<F>(handler)](const void* data) { h(*static_cast<const T*>(data)); });
         return EventSubscription(bus_, event_id, index, generation);
+    }
+
+    template<typename T, typename F>
+    ScopedEventSubscription SubscribeScoped(F&& handler) {
+        return ScopedEventSubscription(Subscribe<T>(std::forward<F>(handler)));
     }
 
     template<typename T, typename... Args>
@@ -938,8 +1479,10 @@ public:
 
     std::uint64_t WorldId() const noexcept { return world_id_; }
     std::size_t StorageVersion() const { return storage_version_; }
+    const WorldVersions& Versions() const noexcept { return versions_; }
     std::size_t EntityArchetype(EntityId index) const { return entity_archetype_[index]; }
     std::size_t EntityRow(EntityId index) const { return entity_row_[index]; }
+    Entity EntityAtUnchecked(EntityId index) const noexcept { return entities_[index]; }
 
     void ReserveEntities(std::size_t capacity) {
         RequireStructuralAccess();
@@ -1001,77 +1544,83 @@ public:
         std::size_t version = 0;
 
         // [component id][archetype id] -> column index, or -1 when absent.
-        mutable std::vector<std::vector<std::int16_t>> columns;
+        // Populated eagerly when the cache snapshot is built so reads are lock-free.
+        std::vector<std::vector<std::int16_t>> columns;
 
-        // One plan per distinct (dense required, dense excluded) signature:
-        // matches[aid] == true when archetype `aid` satisfies the signature.
+        // One plan per distinct (dense required, dense excluded, dense any groups)
+        // signature: matches[aid] == 1 when archetype `aid` satisfies the signature,
+        // and matched_aids lists all matching archetype ids compactly.
         struct Plan {
             std::vector<ComponentTypeId> dense_required;
             std::vector<ComponentTypeId> dense_excluded;
-            std::vector<bool> matches;
+            std::vector<std::vector<ComponentTypeId>> dense_any_groups;
+            std::vector<std::uint8_t> matches;
+            std::vector<std::size_t> matched_aids;
         };
         // deque: element addresses stay stable while new plans are appended.
         mutable std::deque<Plan> plans;
         mutable std::shared_mutex mutex;
 
         const std::vector<std::int16_t>& ColumnIndices(
-            ComponentTypeId id, const std::vector<std::unique_ptr<Archetype>>& archetypes) const {
-            {
-                std::shared_lock<std::shared_mutex> lock(mutex);
-                if (id < columns.size() && columns[id].size() == archetypes.size()) {
-                    return columns[id];
-                }
-            }
-            std::unique_lock<std::shared_mutex> lock(mutex);
-            if (id < columns.size() && columns[id].size() == archetypes.size()) {
-                return columns[id];
-            }
-            std::vector<std::int16_t> row;
-            row.reserve(archetypes.size());
-            for (const auto& a : archetypes) {
-                row.push_back(static_cast<std::int16_t>(a->ColumnIndex(id)));
-            }
-            columns[id] = std::move(row);
+            ComponentTypeId id, const std::vector<std::unique_ptr<Archetype>>& /*archetypes*/) const {
             return columns[id];
         }
 
-        const std::vector<bool>& Matches(
+        const Plan& GetPlan(
             std::span<const ComponentTypeId> dense_required,
             std::span<const ComponentTypeId> dense_excluded,
+            const std::vector<std::vector<ComponentTypeId>>& dense_any_groups,
             const std::vector<std::unique_ptr<Archetype>>& archetypes) const {
             {
                 std::shared_lock<std::shared_mutex> lock(mutex);
-                if (const std::vector<bool>* found = Find(dense_required, dense_excluded)) {
+                if (const Plan* found = Find(dense_required, dense_excluded, dense_any_groups)) {
                     return *found;
                 }
             }
             std::unique_lock<std::shared_mutex> lock(mutex);
-            if (const std::vector<bool>* found = Find(dense_required, dense_excluded)) {
+            if (const Plan* found = Find(dense_required, dense_excluded, dense_any_groups)) {
                 return *found;
             }
             Plan plan;
             plan.dense_required.assign(dense_required.begin(), dense_required.end());
             plan.dense_excluded.assign(dense_excluded.begin(), dense_excluded.end());
+            plan.dense_any_groups = dense_any_groups;
             plan.matches.reserve(archetypes.size());
-            for (const auto& a : archetypes) {
-                plan.matches.push_back(detail::ArchetypeContainsAll(*a, dense_required) &&
-                                       !detail::ArchetypeContainsAny(*a, dense_excluded));
+            for (std::size_t aid = 0; aid < archetypes.size(); ++aid) {
+                const auto& a = *archetypes[aid];
+                bool ok = detail::ArchetypeContainsAll(a, dense_required) &&
+                          !detail::ArchetypeContainsAny(a, dense_excluded);
+                if (ok) {
+                    for (const auto& group : dense_any_groups) {
+                        if (!detail::ArchetypeContainsAny(a, group)) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                plan.matches.push_back(ok ? 1 : 0);
+                if (ok) {
+                    plan.matched_aids.push_back(aid);
+                }
             }
             plans.push_back(std::move(plan));
-            return plans.back().matches;
+            return plans.back();
         }
 
     private:
-        const std::vector<bool>* Find(std::span<const ComponentTypeId> dense_required,
-                                      std::span<const ComponentTypeId> dense_excluded) const {
+        const Plan* Find(std::span<const ComponentTypeId> dense_required,
+                         std::span<const ComponentTypeId> dense_excluded,
+                         const std::vector<std::vector<ComponentTypeId>>& dense_any_groups) const {
             for (const Plan& plan : plans) {
                 if (plan.dense_required.size() == dense_required.size() &&
                     plan.dense_excluded.size() == dense_excluded.size() &&
+                    plan.dense_any_groups.size() == dense_any_groups.size() &&
                     std::equal(plan.dense_required.begin(), plan.dense_required.end(),
                                dense_required.begin()) &&
                     std::equal(plan.dense_excluded.begin(), plan.dense_excluded.end(),
-                               dense_excluded.begin())) {
-                    return &plan.matches;
+                               dense_excluded.begin()) &&
+                    plan.dense_any_groups == dense_any_groups) {
+                    return &plan;
                 }
             }
             return nullptr;
@@ -1079,15 +1628,29 @@ public:
     };
 
     // Returns the shared cache for the current storage version, rebuilding it
-    // when archetypes / components changed. The returned pointer keeps the
-    // cache alive; old Query objects simply hold the previous snapshot.
+    // when archetypes / components changed. Warm reads avoid mutex locking.
     std::shared_ptr<const QueryCache> AcquireQueryCache() const {
-        std::lock_guard<std::mutex> lock(query_cache_mutex_);
-        if (!query_cache_ || query_cache_->version != storage_version_) {
-            auto fresh = std::make_shared<QueryCache>();
-            fresh->version = storage_version_;
-            fresh->columns.resize(component_infos_.size());
-            query_cache_ = std::move(fresh);
+        if (!query_cache_ready_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(query_cache_mutex_);
+            if (!query_cache_ready_.load(std::memory_order_relaxed)) {
+                auto fresh = std::make_shared<QueryCache>();
+                fresh->version = storage_version_;
+                const std::size_t comp_count = component_infos_.size();
+                const std::size_t arch_count = archetypes_.size();
+                fresh->columns.resize(comp_count);
+                for (std::size_t cid = 0; cid < comp_count; ++cid) {
+                    auto& row = fresh->columns[cid];
+                    row.resize(arch_count, -1);
+                    if (component_kinds_[cid] == StorageKind::Dense) {
+                        for (std::size_t aid = 0; aid < arch_count; ++aid) {
+                            row[aid] = static_cast<std::int16_t>(
+                                archetypes_[aid]->ColumnIndex(static_cast<ComponentTypeId>(cid)));
+                        }
+                    }
+                }
+                query_cache_ = std::move(fresh);
+                query_cache_ready_.store(true, std::memory_order_release);
+            }
         }
         return query_cache_;
     }
@@ -1177,6 +1740,7 @@ private:
         if (IsSparseId(id)) {
             T& result = SparseStorageAt<T>(id).Emplace(e.GetIndex(), std::forward<Args>(args)...);
             SetSparseBit(e.GetIndex(), id);
+            ++versions_.structural;
             Notify(construct_signals_, id, e);
             return result;
         }
@@ -1249,11 +1813,71 @@ private:
         component_infos_[id] = ComponentInfo{sizeof(T), alignof(T), ComponentNameOf<T>()};
         component_kinds_[id] = Kind;
         ++storage_count_;
-        ++storage_version_;
+        ++versions_.registration;
+        InvalidateQueryCache();
         return id;
     }
 
-    // Add a DENSE component (moves the entity between archetypes).
+    // Allocates `out.size()` entity slots directly into archetype `target_aid`
+    // in a single reservation pass. Strong exception safety.
+    void AllocateEntitySlots(std::size_t target_aid, std::span<Entity> out) {
+        const std::size_t count = out.size();
+        const std::size_t reused = (std::min)(count, free_list_.size());
+        const std::size_t fresh = count - reused;
+        const std::size_t old_size = entities_.size();
+        if (fresh > (std::numeric_limits<EntityId>::max)() - old_size ||
+            old_size + fresh >= entities_.max_size()) {
+            throw EkitException("ekit: entity slots exhausted.");
+        }
+        const std::size_t new_size = old_size + fresh;
+        const std::size_t new_mask_size = SparseMaskSize(new_size, sparse_words_);
+        Archetype& target = *archetypes_[target_aid];
+
+        // Reserve all backing storage before mutating any state.
+        entities_.reserve(new_size);
+        alive_.reserve(new_size);
+        entity_archetype_.reserve(new_size);
+        entity_row_.reserve(new_size);
+        entity_sparse_mask_.reserve(new_mask_size);
+        target.Reserve(target.RowCount() + count);
+
+        std::size_t out_idx = 0;
+        for (std::size_t i = 0; i < reused; ++i) {
+            const EntityId index = free_list_.back();
+            free_list_.pop_back();
+            const Entity entity(index, entities_[index].GetGeneration());
+            const std::size_t row = target.RowCount();
+            target.entities.push_back(index);
+            entities_[index] = entity;
+            alive_[index] = 1;
+            entity_archetype_[index] = target_aid;
+            entity_row_[index] = row;
+            out[out_idx++] = entity;
+        }
+
+        for (std::size_t i = 0; i < fresh; ++i) {
+            const EntityId index = static_cast<EntityId>(old_size + i);
+            const Entity entity(index, 1);
+            const std::size_t row = target.RowCount();
+            target.entities.push_back(index);
+            entities_.push_back(entity);
+            alive_.push_back(1);
+            entity_archetype_.push_back(target_aid);
+            entity_row_.push_back(row);
+            out[out_idx++] = entity;
+        }
+        if (fresh != 0 && sparse_words_ != 0) {
+            entity_sparse_mask_.resize(new_mask_size, 0);
+        }
+        const std::size_t final_rows = target.RowCount();
+        for (std::size_t k = 0; k < target.columns.size(); ++k) {
+            target.columns[k].Resize(final_rows * target.sizes[k]);
+        }
+        alive_count_ += count;
+        ++versions_.structural;
+    }
+
+    // Add a DENSE component (moves the entity between archetypes using cached TransitionPlan).
     template<typename T, typename... Args>
     T& AddDense(Entity e, ComponentTypeId id, Args&&... args) {
         const EntityId index = e.GetIndex();
@@ -1268,25 +1892,22 @@ private:
         // leaves both archetypes intact.
         T value{std::forward<Args>(args)...};
 
-        // Cached transition edge: skip the signature copy/sort/index lookup.
-        const std::size_t to_aid = AddEdge(from, id);
-        Archetype& to = *archetypes_[to_aid];
+        const Archetype::TransitionPlan& plan = AddPlan(from, id);
+        Archetype& to = *archetypes_[plan.target_aid];
 
         to.PushRow(index);
         const std::size_t to_row = to.RowCount() - 1;
-        for (std::size_t k = 0; k < from.types.size(); ++k) {
-            const ComponentTypeId cid = from.types[k];
-            const std::ptrdiff_t to_k = to.ColumnIndex(cid);
-            std::memcpy(to.columns[to_k].Data() + to_row * from.sizes[k],
-                        from.columns[k].Data() + from_row * from.sizes[k], from.sizes[k]);
+        for (const auto& copy : plan.copies) {
+            std::memcpy(to.columns[copy.dst_col].Data() + to_row * copy.size,
+                        from.columns[copy.src_col].Data() + from_row * copy.size, copy.size);
         }
-        const std::ptrdiff_t new_k = to.ColumnIndex(id);
-        to.Write<T>(static_cast<std::size_t>(new_k), to_row, value);
+        to.Write<T>(plan.added_col, to_row, value);
 
         EraseFromArchetype(from_aid, from_row);
-        entity_archetype_[index] = to_aid;
+        entity_archetype_[index] = plan.target_aid;
         entity_row_[index] = to_row;
-        return to.Column<T>(static_cast<std::size_t>(new_k))[to_row];
+        ++versions_.structural;
+        return to.Column<T>(plan.added_col)[to_row];
     }
 
     bool RemoveDense(Entity e, ComponentTypeId id) {
@@ -1298,44 +1919,54 @@ private:
             return false;
         }
 
-        const std::size_t to_aid = RemoveEdge(from, id);
-        Archetype& to = *archetypes_[to_aid];
+        const Archetype::TransitionPlan& plan = RemovePlan(from, id);
+        Archetype& to = *archetypes_[plan.target_aid];
 
         Notify(destroy_signals_, id, e);
         to.PushRow(index);
         const std::size_t to_row = to.RowCount() - 1;
-        for (std::size_t k = 0; k < from.types.size(); ++k) {
-            if (from.types[k] == id) {
-                continue;
-            }
-            const std::ptrdiff_t to_k = to.ColumnIndex(from.types[k]);
-            std::memcpy(to.columns[to_k].Data() + to_row * from.sizes[k],
-                        from.columns[k].Data() + from_row * from.sizes[k], from.sizes[k]);
+        for (const auto& copy : plan.copies) {
+            std::memcpy(to.columns[copy.dst_col].Data() + to_row * copy.size,
+                        from.columns[copy.src_col].Data() + from_row * copy.size, copy.size);
         }
 
         EraseFromArchetype(from_aid, from_row);
-        entity_archetype_[index] = to_aid;
+        entity_archetype_[index] = plan.target_aid;
         entity_row_[index] = to_row;
+        ++versions_.structural;
         return true;
     }
 
-    // Archetype reached from `from` by adding component `id` (memoized edge).
-    std::size_t AddEdge(Archetype& from, ComponentTypeId id) {
-        if (auto it = from.add_edges.find(id); it != from.add_edges.end()) {
-            return it->second;
+    // Cached transition plan reached from `from` by adding component `id`.
+    const Archetype::TransitionPlan& AddPlan(Archetype& from, ComponentTypeId id) {
+        if (static_cast<std::size_t>(id) < from.add_plans.size() && from.add_plans[id]) {
+            return *from.add_plans[id];
         }
         std::vector<ComponentTypeId> target_types = from.types;
         target_types.push_back(id);
         std::sort(target_types.begin(), target_types.end());
         const std::size_t to_aid = GetOrCreateArchetype(target_types);
-        from.add_edges.emplace(id, to_aid);
-        return to_aid;
+        const Archetype& to = *archetypes_[to_aid];
+
+        auto plan = std::make_unique<Archetype::TransitionPlan>();
+        plan->target_aid = to_aid;
+        plan->added_col = static_cast<std::size_t>(to.ColumnIndex(id));
+        plan->copies.reserve(from.types.size());
+        for (std::size_t k = 0; k < from.types.size(); ++k) {
+            plan->copies.push_back(Archetype::ColumnCopy{
+                k, static_cast<std::size_t>(to.ColumnIndex(from.types[k])), from.sizes[k]});
+        }
+        if (static_cast<std::size_t>(id) >= from.add_plans.size()) {
+            from.add_plans.resize(static_cast<std::size_t>(id) + 1);
+        }
+        from.add_plans[id] = std::move(plan);
+        return *from.add_plans[id];
     }
 
-    // Archetype reached from `from` by removing component `id` (memoized edge).
-    std::size_t RemoveEdge(Archetype& from, ComponentTypeId id) {
-        if (auto it = from.remove_edges.find(id); it != from.remove_edges.end()) {
-            return it->second;
+    // Cached transition plan reached from `from` by removing component `id`.
+    const Archetype::TransitionPlan& RemovePlan(Archetype& from, ComponentTypeId id) {
+        if (static_cast<std::size_t>(id) < from.remove_plans.size() && from.remove_plans[id]) {
+            return *from.remove_plans[id];
         }
         std::vector<ComponentTypeId> target_types;
         target_types.reserve(from.types.size());
@@ -1345,8 +1976,21 @@ private:
             }
         }
         const std::size_t to_aid = GetOrCreateArchetype(target_types);
-        from.remove_edges.emplace(id, to_aid);
-        return to_aid;
+        const Archetype& to = *archetypes_[to_aid];
+
+        auto plan = std::make_unique<Archetype::TransitionPlan>();
+        plan->target_aid = to_aid;
+        plan->copies.reserve(target_types.size());
+        for (std::size_t k = 0; k < from.types.size(); ++k) {
+            if (from.types[k] == id) continue;
+            plan->copies.push_back(Archetype::ColumnCopy{
+                k, static_cast<std::size_t>(to.ColumnIndex(from.types[k])), from.sizes[k]});
+        }
+        if (static_cast<std::size_t>(id) >= from.remove_plans.size()) {
+            from.remove_plans.resize(static_cast<std::size_t>(id) + 1);
+        }
+        from.remove_plans[id] = std::move(plan);
+        return *from.remove_plans[id];
     }
 
     std::size_t EmptyArchetypeId() {
@@ -1379,8 +2023,14 @@ private:
             archetypes_.pop_back();
             throw;
         }
-        ++storage_version_;
+        ++versions_.archetype;
+        InvalidateQueryCache();
         return id;
+    }
+
+    void InvalidateQueryCache() noexcept {
+        ++storage_version_;
+        query_cache_ready_.store(false, std::memory_order_relaxed);
     }
 
     void EraseFromArchetype(std::size_t aid, std::size_t row) {
@@ -1455,10 +2105,12 @@ private:
     std::vector<StorageKind> component_kinds_{StorageKind::Unregistered};
     std::size_t storage_count_ = 0;
     std::size_t storage_version_ = 0;
+    WorldVersions versions_{};
 
     std::vector<std::unique_ptr<Archetype>> archetypes_;
     std::size_t empty_archetype_id_ = detail::kNpos;
     std::map<std::vector<ComponentTypeId>, std::size_t> archetype_index_;
+    std::vector<ComponentTypeId> transition_scratch_;
     std::vector<std::unique_ptr<IComponentStorage>> sparse_storages_;
 
     std::size_t sparse_words_ = 0;
@@ -1477,10 +2129,11 @@ private:
 
     std::shared_ptr<detail::EventBus> bus_ = std::make_shared<detail::EventBus>();
     mutable std::shared_ptr<QueryCache> query_cache_;
+    mutable std::atomic<bool> query_cache_ready_{false};
     mutable std::mutex query_cache_mutex_;
 };
 
-inline void EventSubscription::Unsubscribe() {
+inline void EventSubscription::Unsubscribe() noexcept {
     if (auto bus = bus_.lock()) {
         bus->Unsubscribe(event_id_, index_, generation_);
     }

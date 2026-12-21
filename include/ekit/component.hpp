@@ -22,11 +22,22 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <typeindex>
 #include <unordered_map>
 #include <vector>
 
 namespace ekit {
+
+// Storage backend for a component type.
+enum class StorageKind { Dense, Sparse, Unregistered };
+
+struct StorageStatistics {
+    StorageKind kind = StorageKind::Unregistered;
+    std::size_t count = 0;
+    std::size_t capacity = 0;
+    std::size_t memory_bytes = 0;
+};
 
 // ---------------------------------------------------------------------------
 // Component declaration
@@ -165,6 +176,9 @@ public:
     std::size_t Size() const noexcept {
         return size_;
     }
+    std::size_t Capacity() const noexcept {
+        return capacity_;
+    }
 
     static constexpr std::size_t MaxSize() noexcept {
         return (std::numeric_limits<std::size_t>::max)();
@@ -202,6 +216,14 @@ public:
 
     void Clear() noexcept {
         size_ = 0;
+    }
+
+    void TrimExcess() {
+        if (size_ == 0) {
+            Release();
+        } else if (capacity_ > size_) {
+            Reallocate(size_);
+        }
     }
 
 private:
@@ -266,13 +288,24 @@ public:
     // One byte column per component type; column k holds rows * sizes[k] bytes.
     std::vector<AlignedBytes> columns;
 
-    // Transition-edge cache (EnTT-style graph edges): add_edges[id] /
-    // remove_edges[id] hold the id of the archetype reached by adding /
-    // removing component `id` from this archetype. Edges never go stale
-    // (archetypes are never destroyed), so entity migrations skip re-sorting
-    // the signature and looking it up in the world's archetype index.
-    std::unordered_map<ComponentTypeId, std::size_t> add_edges;
-    std::unordered_map<ComponentTypeId, std::size_t> remove_edges;
+    // Precomputed column copy operation for an archetype transition.
+    struct ColumnCopy {
+        std::size_t src_col = 0;
+        std::size_t dst_col = 0;
+        std::size_t size = 0;
+    };
+
+    // Cached transition plan from this archetype to another archetype.
+    struct TransitionPlan {
+        std::size_t target_aid = detail::kNpos;
+        std::size_t added_col = detail::kNpos;
+        std::vector<ColumnCopy> copies;
+    };
+
+    // O(1) flat transition-plan cache indexed by ComponentTypeId.
+    // Plans never go stale because archetypes are never destroyed.
+    std::vector<std::unique_ptr<TransitionPlan>> add_plans;
+    std::vector<std::unique_ptr<TransitionPlan>> remove_plans;
 
     std::size_t RowCount() const {
         return entities.size();
@@ -322,6 +355,19 @@ public:
         }
     }
 
+    // Appends multiple zero-initialized rows in one reservation pass.
+    void PushRows(std::span<const EntityId> new_entities) {
+        if (new_entities.empty()) {
+            return;
+        }
+        const std::size_t next_rows = entities.size() + new_entities.size();
+        Reserve(next_rows);
+        entities.insert(entities.end(), new_entities.begin(), new_entities.end());
+        for (std::size_t k = 0; k < columns.size(); ++k) {
+            columns[k].Resize(next_rows * sizes[k]);
+        }
+    }
+
     void Reserve(std::size_t capacity) {
         entities.reserve(capacity);
         for (std::size_t k = 0; k < columns.size(); ++k) {
@@ -366,6 +412,13 @@ public:
             col.Clear();
         }
     }
+
+    void TrimExcess() {
+        entities.shrink_to_fit();
+        for (auto& col : columns) {
+            col.TrimExcess();
+        }
+    }
 };
 
 // ---------------------------------------------------------------------------
@@ -383,6 +436,9 @@ public:
     virtual bool Contains(EntityId index) const = 0;
     virtual bool TryRemove(EntityId index) = 0;
     virtual void Clear() = 0;
+    virtual void TrimExcess() = 0;
+    virtual std::size_t Capacity() const = 0;
+    virtual std::size_t MemoryBytes() const = 0;
     virtual std::type_index GetTypeIndex() const = 0;
     virtual const char* GetTypeName() const = 0;
 };
@@ -426,6 +482,10 @@ public:
     }
 
     std::size_t Size() const { return size_; }
+    std::size_t Capacity() const { return pages_.size() * PageSize; }
+    std::size_t MemoryBytes() const {
+        return pages_.size() * PageSize * sizeof(T) + pages_.capacity() * sizeof(Page);
+    }
     T& At(std::size_t index) { return pages_[index / PageSize].get()[index % PageSize]; }
     const T& At(std::size_t index) const { return pages_[index / PageSize].get()[index % PageSize]; }
 
@@ -453,6 +513,13 @@ public:
     void Clear() noexcept {
         while (size_ != 0) PopBack();
         pages_.clear();
+    }
+    void TrimExcess() {
+        const std::size_t needed = size_ / PageSize + (size_ % PageSize != 0);
+        if (pages_.size() > needed) {
+            pages_.resize(needed);
+        }
+        pages_.shrink_to_fit();
     }
 
 private:
@@ -489,6 +556,10 @@ public:
     }
 
     std::size_t Size() const { return size_; }
+    std::size_t Capacity() const { return slots_.Capacity(); }
+    std::size_t MemoryBytes() const {
+        return slots_.MemoryBytes() + order_.capacity() * sizeof(std::uint32_t);
+    }
     T& At(std::size_t row) { return *slots_.At(order_[row]); }
     const T& At(std::size_t row) const { return *slots_.At(order_[row]); }
 
@@ -521,6 +592,13 @@ public:
         slots_.Clear();
         order_.clear();
         size_ = 0;
+    }
+    void TrimExcess() {
+        if (size_ == 0) {
+            slots_.Clear();
+            order_.clear();
+            order_.shrink_to_fit();
+        }
     }
 
 private:
@@ -613,9 +691,45 @@ public:
     }
 
     void Clear() override {
+        if (entities_.size() * 4 < sparse_.size()) {
+            for (EntityId index : entities_) {
+                sparse_[index] = 0;
+            }
+        } else {
+            std::fill(sparse_.begin(), sparse_.end(), 0);
+        }
         components_.Clear();
         entities_.clear();
-        std::fill(sparse_.begin(), sparse_.end(), 0);
+    }
+
+    void TrimExcess() override {
+        components_.TrimExcess();
+        entities_.shrink_to_fit();
+        if (entities_.empty()) {
+            sparse_.clear();
+            sparse_.shrink_to_fit();
+        } else {
+            std::size_t max_index = 0;
+            for (EntityId idx : entities_) {
+                if (static_cast<std::size_t>(idx) > max_index) {
+                    max_index = static_cast<std::size_t>(idx);
+                }
+            }
+            if (max_index + 1 < sparse_.size()) {
+                sparse_.resize(max_index + 1);
+            }
+            sparse_.shrink_to_fit();
+        }
+    }
+
+    std::size_t Capacity() const override {
+        return components_.Capacity();
+    }
+
+    std::size_t MemoryBytes() const override {
+        return components_.MemoryBytes() +
+               entities_.capacity() * sizeof(EntityId) +
+               sparse_.capacity() * sizeof(std::uint32_t);
     }
 
     EntityId EntityAt(std::size_t dense_index) const {
