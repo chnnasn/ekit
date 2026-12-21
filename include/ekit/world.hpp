@@ -28,6 +28,7 @@
 #include "query.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cstdint>
 #include <deque>
@@ -69,24 +70,44 @@ struct HandlerSlot {
 // do not grow their slot containers monotonically.
 class EventBus {
 public:
+    struct Sink {
+        std::deque<HandlerSlot> slots;
+        std::vector<std::size_t> free;
+        std::size_t active = 0;
+        bool is_destroy = false;
+        std::size_t id = 0;
+    };
+
+    bool HasDestroyListeners() const { return destroy_listeners_ != 0; }
+
+    Sink& GetSink(std::size_t event_id) {
+        auto& sink = sinks_[event_id];
+        sink.id = event_id;
+        return sink;
+    }
+
     std::pair<std::size_t, std::uint32_t> Subscribe(std::size_t event_id,
                                                     std::function<void(const void*)> fn) {
-        std::deque<HandlerSlot>& slots = sinks_[event_id];
-        std::vector<std::size_t>& free = free_slots_[event_id];
+        auto& sink = GetSink(event_id);
+        auto& slots = sink.slots;
+        auto& free = sink.free;
+        std::size_t index = slots.size();
         // Do not reuse free slots while an Emit is active: reusing a slot at
         // index < count could overwrite a handler or fire the newly subscribed
         // handler during the already-running Emit.
         if (emit_depth_ == 0 && !free.empty()) {
-            const std::size_t index = free.back();
+            index = free.back();
             free.pop_back();
             HandlerSlot& slot = slots[index];
             slot.fn = std::move(fn);
             slot.alive = true;
             slot.generation += 1;
-            return {index, slot.generation};
+        } else {
+            slots.push_back(HandlerSlot{std::move(fn), 0, true});
         }
-        slots.push_back(HandlerSlot{std::move(fn), 0, true});
-        return {slots.size() - 1, 0};
+        ++sink.active;
+        if (sink.is_destroy) ++destroy_listeners_;
+        return {index, slots[index].generation};
     }
 
     void Unsubscribe(std::size_t event_id, std::size_t index, std::uint32_t generation) {
@@ -94,18 +115,21 @@ public:
         if (it == sinks_.end()) {
             return;
         }
-        std::deque<HandlerSlot>& slots = it->second;
+        auto& sink = it->second;
+        auto& slots = sink.slots;
         if (index >= slots.size()) {
             return;
         }
         HandlerSlot& slot = slots[index];
         if (slot.alive && slot.generation == generation) {
             slot.alive = false;
+            --sink.active;
+            if (sink.is_destroy) --destroy_listeners_;
             if (emit_depth_ == 0) {
                 // Destroy the callable outside the slot before recycling it.
                 auto fn = std::move(slot.fn);
                 fn = nullptr;
-                free_slots_[event_id].push_back(index);
+                sink.free.push_back(index);
             } else {
                 // Defer callable destruction and slot recycling until the
                 // outermost Emit exits, since this handler may be running.
@@ -119,16 +143,17 @@ public:
         if (it == sinks_.end()) {
             return false;
         }
-        const std::deque<HandlerSlot>& slots = it->second;
+        const auto& slots = it->second.slots;
         return index < slots.size() && slots[index].alive &&
                slots[index].generation == generation;
     }
 
     void Emit(std::size_t event_id, const void* data) {
         auto it = sinks_.find(event_id);
-        if (it == sinks_.end()) {
-            return;
-        }
+        if (it != sinks_.end() && it->second.active) Emit(it->second, data);
+    }
+
+    void Emit(Sink& sink, const void* data) {
         struct EmitGuard {
             EventBus* bus;
             ~EmitGuard() {
@@ -144,7 +169,7 @@ public:
         // rehash) and iterate by index up to the initial snapshot count so a
         // callback calling Subscribe cannot invalidate iterators or trigger
         // newly added handlers within the same Emit.
-        std::deque<HandlerSlot>& slots = it->second;
+        auto& slots = sink.slots;
         const std::size_t count = slots.size();
         for (std::size_t i = 0; i < count; ++i) {
             if (slots[i].alive) {
@@ -160,20 +185,23 @@ private:
             pending_free_.clear();
             for (const auto& [event_id, index] : batch) {
                 auto it = sinks_.find(event_id);
-                if (it == sinks_.end() || index >= it->second.size()) {
+                if (it == sinks_.end() || index >= it->second.slots.size()) {
                     continue;
                 }
-                auto fn = std::move(it->second[index].fn);
+                auto& sink = it->second;
+                auto fn = std::move(sink.slots[index].fn);
                 fn = nullptr;
-                free_slots_[event_id].push_back(index);
+                sink.free.push_back(index);
             }
         }
     }
 
-    std::unordered_map<std::size_t, std::deque<HandlerSlot>> sinks_;
-    std::unordered_map<std::size_t, std::vector<std::size_t>> free_slots_;
+    std::unordered_map<std::size_t, Sink> sinks_;
+    std::size_t destroy_listeners_ = 0;
     std::vector<std::pair<std::size_t, std::size_t>> pending_free_;
-    std::size_t emit_depth_ = 0;
+    // Parallel updates may publish to a fixed set of handlers. Connecting and
+    // disconnecting still require exclusive access to the World.
+    std::atomic<std::size_t> emit_depth_{0};
 };
 
 template<typename T, typename = void>
@@ -222,6 +250,36 @@ private:
 // ---------------------------------------------------------------------------
 
 class World {
+    // One guard per traversal, including its parallel work and nested queries.
+    // Structural writes still require external synchronization between threads.
+    class VisitGuard {
+    public:
+        explicit VisitGuard(const World& world) : count_(world.active_visits_) {
+            count_.fetch_add(1, std::memory_order_relaxed);
+        }
+        ~VisitGuard() { count_.fetch_sub(1, std::memory_order_relaxed); }
+        VisitGuard(const VisitGuard&) = delete;
+        VisitGuard& operator=(const VisitGuard&) = delete;
+    private:
+        std::atomic<std::size_t>& count_;
+    };
+
+    void RequireStructuralAccess() const {
+        if (active_visits_.load(std::memory_order_relaxed) != 0) {
+            throw EkitException("ekit: defer structural changes until iteration, Patch and "
+                                "component lifecycle callbacks have finished.");
+        }
+    }
+
+    // The bus never erases sinks. Cache their stable addresses for direct
+    // dispatch and skip the extra destroy pass after the last disconnect.
+    struct Signals {
+        std::vector<detail::EventBus::Sink*> sinks;
+        bool Has(ComponentTypeId id) const {
+            return id < sinks.size() && sinks[id] && sinks[id]->active;
+        }
+    };
+
 public:
     World() = default;
     World(const World&) = delete;
@@ -301,6 +359,7 @@ public:
     // =====================================================================
 
     Entity Create() {
+        RequireStructuralAccess();
         const auto aid = EmptyArchetypeId();
         auto& empty = *archetypes_[aid];
         const auto row = empty.RowCount();
@@ -370,7 +429,14 @@ public:
         if (!IsAlive(e)) {
             return;
         }
+        RequireStructuralAccess();
         const auto index = e.GetIndex();
+        if (bus_->HasDestroyListeners()) NotifyDestroy(e);
+
+        // A throwing sparse move must not leave an alive entity without a row.
+        ForEachSparseId<true>(index, [&](ComponentTypeId id) {
+            sparse_storages_[id]->TryRemove(index);
+        });
 
         if (auto it = entity_to_name_.find(index); it != entity_to_name_.end()) {
             name_to_entity_.erase(it->second);
@@ -378,33 +444,16 @@ public:
         }
 
         EraseFromArchetype(entity_archetype_[index], entity_row_[index]);
-        // Only visit the sparse storages this entity actually has (tracked in
-        // a per-entity bitmask) instead of every registered sparse storage.
-        if (sparse_words_ != 0) {
-            const std::size_t base = static_cast<std::size_t>(index) * sparse_words_;
-            for (std::size_t w = 0; w < sparse_words_; ++w) {
-                std::uint64_t bits = entity_sparse_mask_[base + w];
-                while (bits != 0) {
-                    const unsigned b = std::countr_zero(bits);
-                    bits &= bits - 1;
-                    const auto sid = static_cast<ComponentTypeId>(w * 64 + b);
-                    if (sid < sparse_storages_.size() && sparse_storages_[sid]) {
-                        sparse_storages_[sid]->TryRemove(index);
-                    }
-                }
-                entity_sparse_mask_[base + w] = 0;
-            }
-        }
 
         const auto generation = static_cast<EntityGeneration>(e.GetGeneration() + 1);
         // Keep the next generation for reuse, but clear the index in the stored
         // handle so no handle for this slot can compare equal while it is dead.
         entities_[index] = Entity(0, generation);
         alive_[index] = 0;
+        --alive_count_;
         if (generation != 0) {
             free_list_.push_back(index);
         }
-        --alive_count_;
     }
 
     bool IsAlive(Entity e) const {
@@ -476,6 +525,57 @@ public:
     }
 
     // =====================================================================
+    // Component lifecycle. Connect accepts (World&, Entity) or (Entity).
+    // Keep the EventSubscription to disconnect, just like Subscribe().
+    // =====================================================================
+
+    class ComponentSignal {
+    public:
+        template<typename F>
+        EventSubscription Connect(F&& handler) const {
+            return world_.ConnectSignal(signals_, id_, std::forward<F>(handler));
+        }
+
+    private:
+        friend class World;
+        ComponentSignal(World& world, Signals& signals, ComponentTypeId id)
+            : world_(world), signals_(signals), id_(id) {}
+        World& world_;
+        Signals& signals_;
+        ComponentTypeId id_;
+    };
+
+    template<typename T>
+    ComponentSignal OnConstruct() {
+        return {*this, construct_signals_, GetComponentTypeId<T>()};
+    }
+
+    template<typename T>
+    ComponentSignal OnUpdate() {
+        return {*this, update_signals_, GetComponentTypeId<T>()};
+    }
+
+    template<typename T>
+    ComponentSignal OnDestroy() {
+        return {*this, destroy_signals_, GetComponentTypeId<T>()};
+    }
+
+    template<typename T, typename F>
+    EventSubscription OnConstruct(F&& handler) {
+        return OnConstruct<T>().Connect(std::forward<F>(handler));
+    }
+
+    template<typename T, typename F>
+    EventSubscription OnUpdate(F&& handler) {
+        return OnUpdate<T>().Connect(std::forward<F>(handler));
+    }
+
+    template<typename T, typename F>
+    EventSubscription OnDestroy(F&& handler) {
+        return OnDestroy<T>().Connect(std::forward<F>(handler));
+    }
+
+    // =====================================================================
     // Component access
     // =====================================================================
 
@@ -483,12 +583,7 @@ public:
     T& Add(Entity e, Args&&... args) {
         RequireAlive(e);
         const ComponentTypeId id = GetComponentTypeId<T>();
-        if (component_kinds_[id] == StorageKind::Sparse) {
-            T& result = SparseStorageAt<T>(id).Emplace(e.GetIndex(), std::forward<Args>(args)...);
-            SetSparseBit(e.GetIndex(), id);
-            return result;
-        }
-        return AddDense<T>(e, id, std::forward<Args>(args)...);
+        return Insert<T>(e, id, std::forward<Args>(args)...);
     }
 
     template<typename T, typename... Args>
@@ -507,13 +602,12 @@ public:
                     *existing = T(std::forward<Args>(args)...);
                 } else {
                     static_assert(std::is_move_assignable_v<T>,
-                                  "ekit: Set needs assignment. Use Add and Patch for immovable components.");
+                                  "ekit: Set and AddOrReplace need assignment. Use Add and Patch for immovable components.");
                 }
+                Notify(update_signals_, id, e);
                 return *existing;
             }
-            T& result = storage.Emplace(e.GetIndex(), std::forward<Args>(args)...);
-            SetSparseBit(e.GetIndex(), id);
-            return result;
+            return Insert<T>(e, id, std::forward<Args>(args)...);
         }
         Archetype& a = *archetypes_[entity_archetype_[e.GetIndex()]];
         const std::size_t row = entity_row_[e.GetIndex()];
@@ -521,9 +615,15 @@ public:
         if (col >= 0) {
             T value{std::forward<Args>(args)...};
             a.Write<T>(static_cast<std::size_t>(col), row, value);
+            Notify(update_signals_, id, e);
             return a.Column<T>(static_cast<std::size_t>(col))[row];
         }
-        return AddDense<T>(e, id, std::forward<Args>(args)...);
+        return Insert<T>(e, id, std::forward<Args>(args)...);
+    }
+
+    template<typename T, typename... Args>
+    T& AddOrReplace(Entity e, Args&&... args) {
+        return Set<T>(e, std::forward<Args>(args)...);
     }
 
     template<typename T>
@@ -531,11 +631,25 @@ public:
         if (!IsAlive(e)) {
             return false;
         }
-        const ComponentTypeId id = GetComponentTypeId<T>();
-        if (component_kinds_[id] == StorageKind::Sparse) {
-            return SparseStorageAt<T>(id).Contains(e.GetIndex());
-        }
-        return archetypes_[entity_archetype_[e.GetIndex()]]->ColumnIndex(id) >= 0;
+        return HasId(e.GetIndex(), GetComponentTypeId<T>());
+    }
+
+    template<typename... Ts>
+    bool HasAll(Entity e) const {
+        static_assert(sizeof...(Ts) > 0, "ekit: HasAll requires at least one component.");
+        if (!IsAlive(e)) return false;
+        const ComponentTypeId ids[] = {GetComponentTypeId<Ts>()...};
+        for (auto id : ids) if (!HasId(e.GetIndex(), id)) return false;
+        return true;
+    }
+
+    template<typename... Ts>
+    bool HasAny(Entity e) const {
+        static_assert(sizeof...(Ts) > 0, "ekit: HasAny requires at least one component.");
+        if (!IsAlive(e)) return false;
+        const ComponentTypeId ids[] = {GetComponentTypeId<Ts>()...};
+        for (auto id : ids) if (HasId(e.GetIndex(), id)) return true;
+        return false;
     }
 
     template<typename T>
@@ -608,7 +722,11 @@ public:
             return false;
         }
         const ComponentTypeId id = GetComponentTypeId<T>();
+        RequireStructuralAccess();
         if (component_kinds_[id] == StorageKind::Sparse) {
+            if (destroy_signals_.Has(id) && HasId(e.GetIndex(), id)) {
+                Notify(destroy_signals_, id, e);
+            }
             if (SparseStorageAt<T>(id).TryRemove(e.GetIndex())) {
                 ClearSparseBit(e.GetIndex(), id);
                 return true;
@@ -622,7 +740,12 @@ public:
     void Patch(Entity e, F&& fn) {
         static_assert(std::is_invocable_v<F&, T&>,
                       "ekit: Patch requires a callable accepting (T&).");
-        fn(Get<T>(e));
+        T& component = Get<T>(e);
+        {
+            VisitGuard guard(*this);
+            std::invoke(fn, component);
+        }
+        Notify(update_signals_, ComponentTypeIdOf<T>(), e);
     }
 
     template<typename T>
@@ -631,7 +754,13 @@ public:
             return;
         }
         const ComponentTypeId id = GetComponentTypeId<T>();
+        RequireStructuralAccess();
         if (component_kinds_[id] == StorageKind::Sparse) {
+            if (destroy_signals_.Has(id)) {
+                for (auto index : sparse_storages_[id]->Entities()) {
+                    Notify(destroy_signals_, id, entities_[index]);
+                }
+            }
             SparseStorageAt<T>(id).Clear();
             // Clear the membership bit of every entity for this component.
             if (sparse_words_ != 0) {
@@ -658,7 +787,11 @@ public:
     }
 
     void ClearAll() {
+        RequireStructuralAccess();
         free_list_.reserve(entities_.size() - 1);
+        if (bus_->HasDestroyListeners()) {
+            ForEachEntity([&](Entity e) { NotifyDestroy(e); });
+        }
         for (auto& a : archetypes_) {
             a->Clear();
         }
@@ -805,6 +938,7 @@ public:
     std::size_t EntityRow(EntityId index) const { return entity_row_[index]; }
 
     void ReserveEntities(std::size_t capacity) {
+        RequireStructuralAccess();
         if (capacity >= entities_.max_size() || capacity > (std::numeric_limits<EntityId>::max)()) {
             throw EkitException("ekit: entity capacity is too large.");
         }
@@ -821,6 +955,7 @@ public:
 
     template<typename T>
     void ReserveSparseComponent(std::size_t capacity) {
+        RequireStructuralAccess();
         const auto id = GetComponentTypeId<T>();
         if (!IsSparseId(id)) {
             throw EkitException("ekit: ReserveSparseComponent requires sparse storage.");
@@ -832,6 +967,7 @@ public:
     // when entities are built through successive Add calls.
     template<typename... Ts>
     void ReserveArchetype(std::size_t capacity) {
+        RequireStructuralAccess();
         std::vector<ComponentTypeId> ids{GetComponentTypeId<Ts>()...};
         for (auto id : ids) {
             if (IsSparseId(id)) throw EkitException("ekit: ReserveArchetype requires dense components.");
@@ -968,6 +1104,83 @@ public:
     }
 
 private:
+    template<typename F>
+    EventSubscription ConnectSignal(Signals& signals, ComponentTypeId id, F&& handler) {
+        using Handler = std::decay_t<F>;
+        static_assert(std::is_copy_constructible_v<Handler>,
+                      "ekit: lifecycle handlers must be copy constructible.");
+        if (id >= signals.sinks.size()) signals.sinks.resize(static_cast<std::size_t>(id) + 1);
+        if (!signals.sinks[id]) {
+            auto& sink = bus_->GetSink(detail::NextTypeId().fetch_add(1));
+            sink.is_destroy = &signals == &destroy_signals_;
+            signals.sinks[id] = &sink;
+        }
+        const auto event_id = signals.sinks[id]->id;
+        const auto [index, generation] = bus_->Subscribe(event_id,
+            [this, fn = std::forward<F>(handler)](const void* data) mutable {
+                const auto e = *static_cast<const Entity*>(data);
+                if constexpr (std::is_invocable_v<Handler&, World&, Entity>) {
+                    std::invoke(fn, *this, e);
+                } else if constexpr (std::is_invocable_v<Handler&, Entity>) {
+                    std::invoke(fn, e);
+                } else {
+                    static_assert(detail::AlwaysFalse<Handler>::value,
+                                  "ekit: lifecycle handlers must accept (World&, Entity) or (Entity).");
+                }
+            });
+        return EventSubscription(bus_, event_id, index, generation);
+    }
+
+    void Notify(const Signals& signals, ComponentTypeId id, Entity e) {
+        if (!signals.Has(id)) return;
+        VisitGuard guard(*this);
+        bus_->Emit(*signals.sinks[id], &e);
+    }
+
+    template<bool Erase, typename F>
+    void ForEachSparseId(EntityId index, F&& visit) {
+        const auto base = static_cast<std::size_t>(index) * sparse_words_;
+        for (std::size_t w = 0; w < sparse_words_; ++w) {
+            auto bits = entity_sparse_mask_[base + w];
+            while (bits != 0) {
+                const auto id = static_cast<ComponentTypeId>(w * 64 + std::countr_zero(bits));
+                visit(id);
+                bits &= bits - 1;
+                if constexpr (Erase) entity_sparse_mask_[base + w] = bits;
+            }
+        }
+    }
+
+    // Publish the complete pre-destruction state, including sibling components
+    // and the name. No row has moved yet, even if a handler throws.
+    void NotifyDestroy(Entity e) {
+        const auto index = e.GetIndex();
+        for (auto id : archetypes_[entity_archetype_[index]]->types) {
+            Notify(destroy_signals_, id, e);
+        }
+        ForEachSparseId<false>(index, [&](ComponentTypeId id) { Notify(destroy_signals_, id, e); });
+    }
+
+    bool HasId(EntityId index, ComponentTypeId id) const {
+        if (!IsSparseId(id)) return archetypes_[entity_archetype_[index]]->ColumnIndex(id) >= 0;
+        const auto word = static_cast<std::size_t>(index) * sparse_words_ + id / 64;
+        return (entity_sparse_mask_[word] & (std::uint64_t{1} << (id % 64))) != 0;
+    }
+
+    template<typename T, typename... Args>
+    T& Insert(Entity e, ComponentTypeId id, Args&&... args) {
+        RequireStructuralAccess();
+        if (IsSparseId(id)) {
+            T& result = SparseStorageAt<T>(id).Emplace(e.GetIndex(), std::forward<Args>(args)...);
+            SetSparseBit(e.GetIndex(), id);
+            Notify(construct_signals_, id, e);
+            return result;
+        }
+        T& result = AddDense<T>(e, id, std::forward<Args>(args)...);
+        Notify(construct_signals_, id, e);
+        return result;
+    }
+
     [[noreturn]] static void ThrowUnregistered(const char* name) {
         throw EkitException("ekit: component '" + std::string(name) +
                             "' is not registered in this World. Call world.RegisterComponent<" +
@@ -989,6 +1202,7 @@ private:
 
     template<typename T, StorageKind Kind>
     ComponentTypeId RegisterComponentImpl() {
+        RequireStructuralAccess();
         static_assert(IsComponent<std::remove_const_t<T>>::value,
                       "ekit: T is not declared as a component. Add 'EKIT_COMPONENT(T)' after "
                       "declaring T, or specialize ekit::IsComponent<T>.");
@@ -1083,6 +1297,7 @@ private:
         const std::size_t to_aid = RemoveEdge(from, id);
         Archetype& to = *archetypes_[to_aid];
 
+        Notify(destroy_signals_, id, e);
         to.PushRow(index);
         const std::size_t to_row = to.RowCount() - 1;
         for (std::size_t k = 0; k < from.types.size(); ++k) {
@@ -1230,6 +1445,8 @@ private:
     }
 
     std::uint64_t world_id_ = detail::NextWorldId().fetch_add(1, std::memory_order_relaxed);
+    mutable std::atomic<std::size_t> active_visits_{0};
+    Signals construct_signals_, update_signals_, destroy_signals_;
     std::vector<ComponentInfo> component_infos_{ComponentInfo{}};
     std::vector<StorageKind> component_kinds_{StorageKind::Unregistered};
     std::size_t storage_count_ = 0;

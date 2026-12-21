@@ -1567,9 +1567,15 @@ TEST(regression_destroy_with_many_sparse_components) {
         entities.push_back(e);
     }
 
+    int destroyed = 0;
+    world.OnDestroy<IndexedSparse<63>>([&](ekit::Entity e) {
+        CHECK((world.HasAll<Position, IndexedSparse<0>, IndexedSparse<63>>(e)));
+        ++destroyed;
+    });
     for (std::size_t i = 0; i < 25; ++i) {
         world.Destroy(entities[i]);
     }
+    CHECK_EQ(destroyed, 13);
 
     // Survivors keep exactly their own components; destroyed slots are clean.
     CHECK_EQ(world.GetAliveEntityCount(), 25u);
