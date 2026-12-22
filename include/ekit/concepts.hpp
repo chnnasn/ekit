@@ -13,6 +13,7 @@
 namespace ekit {
 
 class World;
+class ThreadPool;
 
 // ---------------------------------------------------------------------------
 // Core ECS Type Concepts
@@ -201,12 +202,13 @@ inline constexpr bool kHasValidSystemRequire =
 
 } // namespace detail
 
-// True when S is a valid schedulable system with Execute(World&), explicit
-// Reads/Writes (or ReadResources/WriteResources) TypeList declarations, and
-// valid optional UpdateInGroup / UpdateBefore / UpdateAfter / RequireForUpdate.
+// True when S is a valid schedulable system with Execute(World&) or
+// Execute(World&, ThreadPool&), explicit Reads/Writes (or ReadResources/WriteResources)
+// TypeList declarations, and valid optional UpdateInGroup / UpdateBefore / UpdateAfter / RequireForUpdate.
 template<typename S>
 concept SystemType =
-    requires(std::remove_cvref_t<S>& s, World& w) { s.Execute(w); } &&
+    (requires(std::remove_cvref_t<S>& s, World& w) { s.Execute(w); } ||
+     requires(std::remove_cvref_t<S>& s, World& w, ThreadPool& p) { s.Execute(w, p); }) &&
     detail::kHasValidSystemDependencies<std::remove_cvref_t<S>> &&
     detail::kHasValidSystemGroup<std::remove_cvref_t<S>> &&
     detail::kHasValidSystemBefore<std::remove_cvref_t<S>> &&
@@ -289,8 +291,11 @@ constexpr void ValidateResourceDeclaration() noexcept {
 template<typename S>
 constexpr void ValidateSystemType() noexcept {
     using Raw = std::remove_cvref_t<S>;
-    static_assert(requires(Raw& s, World& w) { s.Execute(w); },
-                  "ekit: system type S must define 'void Execute(ekit::World&)' method.");
+    static_assert(
+        requires(Raw& s, World& w) { s.Execute(w); } ||
+        requires(Raw& s, World& w, ThreadPool& p) { s.Execute(w, p); },
+        "ekit: system type S must define 'void Execute(ekit::World&)' or "
+        "'void Execute(ekit::World&, ekit::ThreadPool&)' method.");
     static_assert(
         (requires { typename Raw::Reads; } || requires { typename Raw::Writes; } ||
          requires { typename Raw::ReadResources; } || requires { typename Raw::WriteResources; }),

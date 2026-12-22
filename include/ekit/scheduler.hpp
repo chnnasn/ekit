@@ -35,8 +35,8 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <exception>
 #include <functional>
 #include <memory>
@@ -95,12 +95,15 @@ public:
         return *this;
     }
 
-    // Registers a system (a class with Execute(World&) and explicit
-    // Reads/Writes declarations). Moves/copies the system into the scheduler.
+    // Registers a system (a class with Execute(World&) and/or
+    // Execute(World&, ThreadPool&), plus explicit Reads/Writes declarations).
+    // Moves/copies the system into the scheduler.
     template<typename T>
     Scheduler& AddSystem(T&& system) {
         using System = std::decay_t<T>;
-        constexpr bool valid_access = detail::IsSystemLike<System>::value &&
+        constexpr bool has_execute =
+            detail::HasWorldExecute<System> || HasPoolExecute<System>;
+        constexpr bool valid_access = has_execute &&
                                       detail::ValidSystemAccess<System>();
         constexpr bool valid_group = detail::ValidSystemGroup<System>();
         constexpr bool valid_before =
@@ -111,8 +114,8 @@ public:
             detail::ValidRequireForUpdateList<detail::SystemRequireForUpdate_t<System>>::value;
 
         static_assert(valid_access,
-                      "ekit: AddSystem requires Execute(World&) and Reads/Writes (or "
-                      "ReadResources/WriteResources) TypeLists. "
+                      "ekit: AddSystem requires Execute(World&) or Execute(World&, ThreadPool&) "
+                      "and Reads/Writes (or ReadResources/WriteResources) TypeLists. "
                       "Use TypeList<> for an independent system; check spelling.");
         static_assert(valid_group,
                       "ekit: UpdateInGroup must be a group tag struct/class type (not a TypeList or primitive).");
@@ -127,7 +130,10 @@ public:
         if constexpr (valid_access && valid_group && valid_before && valid_after && valid_require) {
             auto wrapper = std::make_unique<detail::SystemWrapper<System>>(std::forward<T>(system));
             const bool has_req = wrapper->HasRequireForUpdate();
-            entries_.push_back(SystemEntry{std::move(wrapper), false, false, has_req});
+            constexpr bool has_world_exec = detail::HasWorldExecute<System>;
+            constexpr bool has_pool_exec = HasPoolExecute<System>;
+            entries_.push_back(SystemEntry{std::move(wrapper), false, false, has_req,
+                                           has_world_exec, has_pool_exec});
             graph_dirty_ = true;
             all_started_ = false;
         }
@@ -192,6 +198,18 @@ public:
         return *this;
     }
 
+    // Returns the active ThreadPool (external if configured, else owned if
+    // created, else nullptr when using a custom executor or single-threaded mode).
+    ThreadPool* GetThreadPool() noexcept {
+        if (external_pool_) return external_pool_;
+        return pool_.get();
+    }
+
+    const ThreadPool* GetThreadPool() const noexcept {
+        if (external_pool_) return external_pool_;
+        return pool_.get();
+    }
+
     std::size_t GetThreadCount() const {
         if (external_pool_) return external_pool_->ThreadCount();
         if (external_executor_) return external_executor_->WorkerCount();
@@ -214,6 +232,9 @@ public:
         profile_slots_.clear();
         total_frame_ms_ = 0.0;
         profiled_frames_ = 0;
+        timing_slots_count_ = 0;
+        start_order_.clear();
+        cached_run_state_.reset();
     }
 
     // Opt-in per-system & frame profiling (zero overhead when disabled).
@@ -365,6 +386,8 @@ private:
         bool created = false;
         bool started = false;
         bool has_require_for_update = false;
+        bool has_world_execute = true;
+        bool has_pool_execute = false;
     };
 
     struct SystemDeps {
@@ -387,6 +410,10 @@ private:
         std::size_t detail_b = 0;
     };
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4324)
+#endif
     // Cache-line-isolated profiling counters to eliminate false sharing under parallel runs.
     struct alignas(64) ProfileSlot {
         double last_ms = 0.0;
@@ -396,6 +423,14 @@ private:
         std::uint64_t skip_count = 0;
         std::string name;
     };
+
+    // Cache-line-isolated per-system EMA duration (nanoseconds) for dynamic LPT scheduling.
+    struct alignas(64) TimingSlot {
+        std::atomic<std::uint64_t> ema_ns{0};
+    };
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
     // Resolved execution plan, cached until the system/group set changes.
     struct ExecGraph {
@@ -412,7 +447,42 @@ private:
         std::vector<std::vector<std::size_t>> levels;
         // True if any system in the graph declares RequireForUpdate.
         bool any_require_for_update = false;
+        // True if any system defines Execute(World&, ThreadPool&).
+        bool any_pool_execute = false;
+        // True if any system only defines Execute(World&, ThreadPool&) (no 1-arg Execute(World&)).
+        bool any_pool_only_system = false;
     };
+
+    void EnsureTimingSlots(std::size_t n) {
+        if (timing_slots_cap_ < n) {
+            auto next = std::make_unique<TimingSlot[]>(n);
+            for (std::size_t i = 0; i < timing_slots_count_; ++i) {
+                next[i].ema_ns.store(
+                    timing_slots_[i].ema_ns.load(std::memory_order_relaxed),
+                    std::memory_order_relaxed);
+            }
+            timing_slots_ = std::move(next);
+            timing_slots_cap_ = n;
+        }
+        for (std::size_t i = timing_slots_count_; i < n; ++i) {
+            timing_slots_[i].ema_ns.store(0, std::memory_order_relaxed);
+        }
+        timing_slots_count_ = n;
+    }
+
+    std::uint64_t GetEmaNs(std::size_t i) const noexcept {
+        return timing_slots_[i].ema_ns.load(std::memory_order_relaxed);
+    }
+
+    void UpdateEma(std::size_t i, std::uint64_t elapsed_ns) noexcept {
+        // Fast integer EMA (alpha = 1/4). First non-zero sample seeds directly
+        // so LPT load balancing warms up after a single parallel frame.
+        auto& slot = timing_slots_[i].ema_ns;
+        const std::uint64_t prev = slot.load(std::memory_order_relaxed);
+        const std::uint64_t next =
+            (prev == 0) ? elapsed_ns : ((prev * 3 + elapsed_ns) >> 2);
+        slot.store(next, std::memory_order_relaxed);
+    }
 
     void EnsureProfileSlots() {
         if (profile_slots_.size() != entries_.size()) {
@@ -427,35 +497,59 @@ private:
         }
     }
 
-    void ExecuteSystem(World& world, std::size_t i, bool profile_run) {
+    void ExecuteSystem(World& world, std::size_t i, bool profile_run,
+                       ThreadPool* pool = nullptr, bool record_ema = false) {
         if (entries_[i].has_require_for_update && !entries_[i].system->ShouldUpdate(world)) {
             if (profile_run) {
                 profile_slots_[i].last_ms = 0.0;
                 ++profile_slots_[i].skip_count;
             }
+            if (record_ema) {
+                UpdateEma(i, 0);
+            }
             return;
         }
-        if (profile_run) {
-            struct SystemProfileGuard {
-                ProfileSlot& slot;
+        auto invoke = [&]() {
+            if (pool != nullptr) {
+                entries_[i].system->ExecuteWithPool(world, *pool);
+            } else {
+                entries_[i].system->Execute(world);
+            }
+        };
+        if (profile_run || record_ema) {
+            struct SystemTimingGuard {
+                Scheduler* scheduler;
+                std::size_t index;
+                bool profile;
+                bool ema;
                 std::chrono::steady_clock::time_point start;
-                ~SystemProfileGuard() noexcept {
+                ~SystemTimingGuard() noexcept {
                     const auto end = std::chrono::steady_clock::now();
-                    const double ms =
-                        std::chrono::duration<double, std::milli>(end - start).count();
-                    slot.last_ms = ms;
-                    slot.total_ms += ms;
-                    if (ms > slot.max_ms) {
-                        slot.max_ms = ms;
+                    const auto elapsed = end - start;
+                    if (profile) {
+                        ProfileSlot& slot = scheduler->profile_slots_[index];
+                        const double ms =
+                            std::chrono::duration<double, std::milli>(elapsed).count();
+                        slot.last_ms = ms;
+                        slot.total_ms += ms;
+                        if (ms > slot.max_ms) {
+                            slot.max_ms = ms;
+                        }
+                        ++slot.run_count;
                     }
-                    ++slot.run_count;
+                    if (ema) {
+                        const auto ns =
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+                        scheduler->UpdateEma(index, ns > 0 ? static_cast<std::uint64_t>(ns) : 0);
+                    }
                 }
             };
-            SystemProfileGuard guard{profile_slots_[i], std::chrono::steady_clock::now()};
-            entries_[i].system->Execute(world);
+            SystemTimingGuard guard{this, i, profile_run, record_ema,
+                                    std::chrono::steady_clock::now()};
+            invoke();
             return;
         }
-        entries_[i].system->Execute(world);
+        invoke();
     }
 
     // Resolves Reads/Writes, SystemGroups, and UpdateBefore/UpdateAfter,
@@ -480,6 +574,12 @@ private:
         ComponentTypeId max_cid = 0;
         ResourceTypeId max_rid = 0;
         for (std::size_t i = 0; i < n; ++i) {
+            if (entries_[i].has_pool_execute) {
+                graph.any_pool_execute = true;
+            }
+            if (!entries_[i].has_world_execute) {
+                graph.any_pool_only_system = true;
+            }
             entries_[i].system->GetDependencies(world, comp_reads[i], comp_writes[i]);
             entries_[i].system->GetResourceDependencies(world, res_reads[i], res_writes[i]);
             if (entries_[i].has_require_for_update) {
@@ -956,14 +1056,17 @@ private:
         throw EkitException(std::move(msg));
     }
 
-    void RunWithCustomExecutor(World& world, const ExecGraph& graph, bool profile_run) {
+    void RunWithCustomExecutor(World& world, const ExecGraph& graph, bool profile_run,
+                               ThreadPool* fallback_pool) {
         for (const auto& level : graph.levels) {
             if (level.empty()) continue;
             std::mutex error_mutex;
             std::exception_ptr first_error;
             const std::function<void(std::size_t)> task_fn = [&](std::size_t idx) {
                 try {
-                    ExecuteSystem(world, level[idx], profile_run);
+                    const std::size_t sys_idx = level[idx];
+                    ThreadPool* sys_pool = entries_[sys_idx].has_world_execute ? nullptr : fallback_pool;
+                    ExecuteSystem(world, sys_idx, profile_run, sys_pool, false);
                 } catch (...) {
                     std::lock_guard<std::mutex> lock(error_mutex);
                     if (!first_error) {
@@ -982,6 +1085,18 @@ private:
         }
     }
 
+    struct ReadyItem {
+        std::size_t index = 0;
+        std::uint64_t weight = 0;
+    };
+
+    struct ReadyLess {
+        // Max-heap: higher EMA weight first; ties broken by smaller registration index.
+        bool operator()(const ReadyItem& a, const ReadyItem& b) const noexcept {
+            return (a.weight != b.weight) ? (a.weight < b.weight) : (a.index > b.index);
+        }
+    };
+
     struct RunState {
         Scheduler* scheduler = nullptr;
         World* world = nullptr;
@@ -990,13 +1105,26 @@ private:
         bool profile_run = false;
 
         std::atomic<std::size_t> in_flight{1}; // +1 held by caller during initial submission
+        std::atomic<std::size_t> active_tasks{0}; // submitted lambdas not yet finished on pool workers
         std::atomic<bool> failed{false};
         std::mutex ready_mutex;
-        std::deque<std::size_t> ready;
+        std::vector<ReadyItem> ready;
         std::mutex done_mutex;
         std::condition_variable done_cv;
         std::mutex error_mutex;
         std::exception_ptr first_error;
+
+        void Reset(Scheduler* sched, World* w, const ExecGraph* g, ThreadPool* p, bool prof) noexcept {
+            scheduler = sched;
+            world = w;
+            graph = g;
+            pool = p;
+            profile_run = prof;
+            in_flight.store(1, std::memory_order_relaxed);
+            failed.store(false, std::memory_order_relaxed);
+            ready.clear(); // retains capacity across frames -> 0 heap allocations
+            first_error = nullptr;
+        }
 
         void FinishOne() {
             if (in_flight.fetch_sub(1, std::memory_order_acq_rel) == 1) {
@@ -1017,8 +1145,9 @@ private:
         bool TryPopReady(std::size_t& out) {
             std::lock_guard<std::mutex> lock(ready_mutex);
             if (ready.empty()) return false;
-            out = ready.front();
-            ready.pop_front();
+            std::pop_heap(ready.begin(), ready.end(), ReadyLess{});
+            out = ready.back().index;
+            ready.pop_back();
             return true;
         }
 
@@ -1027,7 +1156,7 @@ private:
             if (graph->indegree[i] == 0 || !failed.load(std::memory_order_acquire)) {
                 bool this_failed = false;
                 try {
-                    scheduler->ExecuteSystem(*world, i, profile_run);
+                    scheduler->ExecuteSystem(*world, i, profile_run, pool, true);
                 } catch (...) {
                     this_failed = true;
                     RecordError(std::current_exception());
@@ -1035,9 +1164,42 @@ private:
                 // Only launch dependents when this system succeeded and the run has not failed.
                 if (!this_failed && !failed.load(std::memory_order_acquire)) {
                     try {
-                        for (std::size_t j : graph->dependents[i]) {
-                            if (scheduler->run_indegree_[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                                PushAndSubmit(j, self);
+                        const auto& deps = graph->dependents[i];
+                        if (deps.size() <= 1) {
+                            for (std::size_t j : deps) {
+                                if (scheduler->run_indegree_[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                    PushAndSubmit(j, self);
+                                }
+                            }
+                        } else {
+                            // Batch newly-unlocked dependents on stack (zero heap allocation)
+                            // and submit heaviest-EMA first for LPT load balancing.
+                            std::size_t unlocked[32];
+                            std::size_t count = 0;
+                            auto flush_unlocked = [&]() {
+                                if (count > 1) {
+                                    std::sort(unlocked, unlocked + count,
+                                              [sched = scheduler](std::size_t a, std::size_t b) noexcept {
+                                                  const std::uint64_t ea = sched->GetEmaNs(a);
+                                                  const std::uint64_t eb = sched->GetEmaNs(b);
+                                                  return (ea != eb) ? (ea > eb) : (a < b);
+                                              });
+                                }
+                                for (std::size_t k = 0; k < count; ++k) {
+                                    PushAndSubmit(unlocked[k], self);
+                                }
+                                count = 0;
+                            };
+                            for (std::size_t j : deps) {
+                                if (scheduler->run_indegree_[j].fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                                    unlocked[count++] = j;
+                                    if (count == 32) {
+                                        flush_unlocked();
+                                    }
+                                }
+                            }
+                            if (count > 0) {
+                                flush_unlocked();
                             }
                         }
                     } catch (...) {
@@ -1056,25 +1218,49 @@ private:
         }
 
         void PushAndSubmit(std::size_t i, const std::shared_ptr<RunState>& self) {
+            const std::uint64_t weight = scheduler->GetEmaNs(i);
             in_flight.fetch_add(1, std::memory_order_relaxed);
             bool pushed = false;
+            bool task_counted = false;
             try {
                 {
                     std::lock_guard<std::mutex> lock(ready_mutex);
-                    ready.push_back(i);
+                    ready.push_back(ReadyItem{i, weight});
+                    std::push_heap(ready.begin(), ready.end(), ReadyLess{});
                     pushed = true;
                 }
+                active_tasks.fetch_add(1, std::memory_order_relaxed);
+                task_counted = true;
                 pool->Submit([state = self] {
+                    struct ActiveTaskGuard {
+                        RunState* rs;
+                        ~ActiveTaskGuard() noexcept {
+                            rs->active_tasks.fetch_sub(1, std::memory_order_release);
+                        }
+                    } guard{state.get()};
                     state->TryRunOneReady(state);
                 });
             } catch (...) {
+                if (task_counted) {
+                    active_tasks.fetch_sub(1, std::memory_order_release);
+                }
+                failed.store(true, std::memory_order_release);
                 if (pushed) {
                     bool removed = false;
                     {
                         std::lock_guard<std::mutex> lock(ready_mutex);
-                        auto it = std::find(ready.begin(), ready.end(), i);
-                        if (it != ready.end()) {
-                            ready.erase(it);
+                        if (!ready.empty()) {
+                            auto it = std::find_if(
+                                ready.begin(), ready.end(),
+                                [i](const ReadyItem& item) noexcept { return item.index == i; });
+                            if (it != ready.end()) {
+                                ready.erase(it);
+                                std::make_heap(ready.begin(), ready.end(), ReadyLess{});
+                            } else {
+                                // A worker already popped `i` (higher priority); cancel one
+                                // remaining queued leaf to preserve (# wakeups) >= (# ready items).
+                                ready.pop_back();
+                            }
                             removed = true;
                         }
                     }
@@ -1093,7 +1279,7 @@ private:
                            bool profile_run) {
         const std::size_t n = entries_.size();
 
-        // Reuse the atomic indegree buffer across runs of the same/smaller size.
+        // Reuse the atomic indegree and EMA timing buffers across runs.
         if (run_indegree_cap_ < n) {
             run_indegree_ = std::make_unique<std::atomic<std::size_t>[]>(n);
             run_indegree_cap_ = n;
@@ -1101,20 +1287,39 @@ private:
         for (std::size_t i = 0; i < n; ++i) {
             run_indegree_[i].store(graph.indegree[i], std::memory_order_relaxed);
         }
+        EnsureTimingSlots(n);
 
-        // Heap-allocated RunState shared with submitted tasks so done_mutex/done_cv
-        // remain alive until the last worker finishes notify_all(), and so nested
-        // pool workers can always drain this run's ready queue unconditionally.
-        auto state = std::make_shared<RunState>();
-        state->scheduler = this;
-        state->world = &world;
-        state->graph = &graph;
-        state->pool = &active_pool;
-        state->profile_run = profile_run;
+        // Reuse RunState across parallel runs (0 heap allocations once warmed).
+        // When active_tasks == 0 (acquire), every previously submitted worker
+        // task has finished touching RunState and synchronized via release.
+        std::shared_ptr<RunState> state;
+        if (cached_run_state_ &&
+            cached_run_state_->active_tasks.load(std::memory_order_acquire) == 0) {
+            state = cached_run_state_;
+            state->Reset(this, &world, &graph, &active_pool, profile_run);
+        } else {
+            state = std::make_shared<RunState>();
+            state->Reset(this, &world, &graph, &active_pool, profile_run);
+            cached_run_state_ = state;
+        }
+
+        // Order initial ready wave by descending EMA duration (LPT), ties broken
+        // by original registration order. Reuses start_order_ with 0 allocations.
+        if (graph.start.size() > 1) {
+            start_order_.assign(graph.start.begin(), graph.start.end());
+            std::sort(start_order_.begin(), start_order_.end(),
+                      [this](std::size_t a, std::size_t b) noexcept {
+                          const std::uint64_t ea = GetEmaNs(a);
+                          const std::uint64_t eb = GetEmaNs(b);
+                          return (ea != eb) ? (ea > eb) : (a < b);
+                      });
+        }
+        const auto& initial_systems =
+            (graph.start.size() > 1) ? start_order_ : graph.start;
 
         std::exception_ptr submit_error;
         try {
-            for (std::size_t i : graph.start) {
+            for (std::size_t i : initial_systems) {
                 state->PushAndSubmit(i, state);
             }
         } catch (...) {
@@ -1148,8 +1353,9 @@ private:
             });
         }
 
+        std::exception_ptr run_error = std::move(state->first_error);
         if (submit_error) std::rethrow_exception(submit_error);
-        if (state->first_error) std::rethrow_exception(state->first_error);
+        if (run_error) std::rethrow_exception(run_error);
     }
 
     void RunImpl(World& world, bool parallel) {
@@ -1202,34 +1408,64 @@ private:
         }
 
         if (!parallel) {
-            if (!profile_run && !graph.any_require_for_update) {
+            if (!profile_run && !graph.any_require_for_update && !graph.any_pool_only_system) {
                 for (std::size_t i : graph.serial_order) {
                     entries_[i].system->Execute(world);
                 }
                 return;
             }
+            ThreadPool* fallback = graph.any_pool_only_system ? EnsureInlineFallbackPool() : nullptr;
             for (std::size_t i : graph.serial_order) {
-                ExecuteSystem(world, i, profile_run);
+                ThreadPool* sys_pool = entries_[i].has_world_execute ? nullptr : fallback;
+                ExecuteSystem(world, i, profile_run, sys_pool, false);
             }
             return;
         }
 
         if (external_executor_ || executor_fn_) {
-            RunWithCustomExecutor(world, graph, profile_run);
+            ThreadPool* fallback = graph.any_pool_only_system ? EnsureInlineFallbackPool() : nullptr;
+            RunWithCustomExecutor(world, graph, profile_run, fallback);
             return;
         }
 
         const std::size_t workers = external_pool_ ? external_pool_->ThreadCount() : thread_count_;
-        if (workers <= 1 || n <= 1) {
-            if (!profile_run && !graph.any_require_for_update) {
+        if (workers <= 1) {
+            if (!profile_run && !graph.any_require_for_update && !graph.any_pool_only_system &&
+                !(external_pool_ != nullptr && graph.any_pool_execute)) {
                 for (std::size_t i : graph.serial_order) {
                     entries_[i].system->Execute(world);
                 }
                 return;
             }
+            ThreadPool* fallback =
+                (graph.any_pool_only_system && !external_pool_) ? EnsureInlineFallbackPool() : nullptr;
             for (std::size_t i : graph.serial_order) {
-                ExecuteSystem(world, i, profile_run);
+                ThreadPool* sys_pool = nullptr;
+                if (entries_[i].has_pool_execute && external_pool_ != nullptr) {
+                    sys_pool = external_pool_;
+                } else if (!entries_[i].has_world_execute) {
+                    sys_pool = fallback;
+                }
+                ExecuteSystem(world, i, profile_run, sys_pool, false);
             }
+            return;
+        }
+
+        if (n == 1) {
+            if (entries_[0].has_pool_execute) {
+                ThreadPool* active_pool = external_pool_;
+                if (!active_pool) {
+                    EnsurePool();
+                    active_pool = pool_.get();
+                }
+                ExecuteSystem(world, 0, profile_run, active_pool, false);
+                return;
+            }
+            if (!profile_run && !graph.any_require_for_update) {
+                entries_[0].system->Execute(world);
+                return;
+            }
+            ExecuteSystem(world, 0, profile_run, nullptr, false);
             return;
         }
 
@@ -1247,10 +1483,18 @@ private:
         }
     }
 
+    ThreadPool* EnsureInlineFallbackPool() {
+        if (!inline_fallback_pool_) {
+            inline_fallback_pool_ = std::make_unique<ThreadPool>(1);
+        }
+        return inline_fallback_pool_.get();
+    }
+
     std::vector<SystemEntry> entries_;
     std::vector<std::size_t> init_order_;
     std::vector<GroupDescriptor> explicit_groups_;
     std::unique_ptr<ThreadPool> pool_;
+    std::unique_ptr<ThreadPool> inline_fallback_pool_;
     ThreadPool* external_pool_ = nullptr;
     ITaskExecutor* external_executor_ = nullptr;
     DispatchFn executor_fn_;
@@ -1258,6 +1502,11 @@ private:
     std::unique_ptr<ExecGraph> graph_;
     std::unique_ptr<std::atomic<std::size_t>[]> run_indegree_;
     std::size_t run_indegree_cap_ = 0;
+    std::unique_ptr<TimingSlot[]> timing_slots_;
+    std::size_t timing_slots_cap_ = 0;
+    std::size_t timing_slots_count_ = 0;
+    std::vector<std::size_t> start_order_;
+    std::shared_ptr<RunState> cached_run_state_;
     std::uint64_t cached_world_id_ = 0;
     bool graph_dirty_ = true;
     bool all_started_ = false;

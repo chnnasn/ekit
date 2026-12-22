@@ -1,10 +1,10 @@
 ﻿#pragma once
 // ekit - system.hpp
 //
-// Systems are classes with an Execute(World&) method that explicitly declare
-// their data dependencies with `using Reads = ...`, `using Writes = ...`,
-// and optional resource dependencies `using ReadResources = ...` /
-// `using WriteResources = ...`:
+// Systems are classes with an Execute(World&) or Execute(World&, ThreadPool&)
+// method that explicitly declare their data dependencies with `using Reads = ...`,
+// `using Writes = ...`, and optional resource dependencies
+// `using ReadResources = ...` / `using WriteResources = ...`:
 //
 //   struct MoveSystem {
 //       using Reads  = ekit::TypeList<Velocity>;
@@ -22,6 +22,7 @@
 // and run via MakeReactiveSystem(world, MySystem{}) or Scheduler::AddReactiveSystem.
 
 #include "world.hpp"
+#include "parallel.hpp"
 
 #include <array>
 #include <memory>
@@ -49,7 +50,16 @@ struct CleanupGroup {};
 // Dependency, ordering, requirement, and lifecycle declarations
 // ---------------------------------------------------------------------------
 
+// True when S defines Execute(World&, ThreadPool&) for hybrid system + data parallelism.
+template<typename S>
+concept HasPoolExecute =
+    requires(std::remove_cvref_t<S>& s, World& w, ThreadPool& pool) { s.Execute(w, pool); };
+
 namespace detail {
+
+template<typename S>
+concept HasWorldExecute =
+    requires(std::remove_cvref_t<S>& s, World& w) { s.Execute(w); };
 
 template<typename G>
 const char* GroupNameOf() noexcept {
@@ -497,7 +507,36 @@ public:
     ReactiveSystemAdapter(ReactiveSystemAdapter&&) noexcept = default;
     ReactiveSystemAdapter& operator=(ReactiveSystemAdapter&&) noexcept = default;
 
-    void Execute(World& world) {
+    void Execute(World& world) requires (!HasPoolExecute<T> || detail::HasWorldExecute<T>) {
+        FlushReactive(world);
+        if constexpr (detail::HasWorldExecute<T>) {
+            system_.Execute(world);
+        }
+    }
+
+    void Execute(World& world, ThreadPool& pool) requires HasPoolExecute<T> {
+        FlushReactive(world);
+        system_.Execute(world, pool);
+    }
+
+    void OnCreate(World& world) requires detail::HasOnCreate<T> {
+        system_.OnCreate(world);
+    }
+    void OnStart(World& world) requires detail::HasOnStart<T> {
+        system_.OnStart(world);
+    }
+    void OnStop(World& world) requires detail::HasOnStop<T> {
+        system_.OnStop(world);
+    }
+    void OnDestroy(World& world) requires detail::HasOnDestroy<T> {
+        system_.OnDestroy(world);
+    }
+
+    T& System() noexcept { return system_; }
+    const T& System() const noexcept { return system_; }
+
+private:
+    void FlushReactive(World& world) {
         std::vector<Entity> batch;
         if constexpr (detail::HasOnAdded<T>) {
             added_state_->Take(batch);
@@ -523,23 +562,6 @@ public:
         }
     }
 
-    void OnCreate(World& world) requires detail::HasOnCreate<T> {
-        system_.OnCreate(world);
-    }
-    void OnStart(World& world) requires detail::HasOnStart<T> {
-        system_.OnStart(world);
-    }
-    void OnStop(World& world) requires detail::HasOnStop<T> {
-        system_.OnStop(world);
-    }
-    void OnDestroy(World& world) requires detail::HasOnDestroy<T> {
-        system_.OnDestroy(world);
-    }
-
-    T& System() noexcept { return system_; }
-    const T& System() const noexcept { return system_; }
-
-private:
     T system_;
     std::shared_ptr<EntityObserver::State> added_state_;
     std::shared_ptr<EntityObserver::State> changed_state_;
@@ -562,6 +584,13 @@ public:
     virtual ~ISystem() = default;
 
     virtual void Execute(World& world) = 0;
+
+    // Optional thread-pool-aware execution for hybrid system + data parallelism.
+    // Defaults to Execute(world) so custom ISystem subclasses remain 100% compatible.
+    virtual void ExecuteWithPool(World& world, ThreadPool& pool) {
+        (void)pool;
+        Execute(world);
+    }
 
     // Resolves the system's declared Reads/Writes against the world. Throws a
     // clear error when a declared component was never registered.
@@ -617,12 +646,32 @@ const char* SystemNameOf() noexcept {
 
 template<typename T>
 class SystemWrapper final : public ISystem {
+    struct EmptyFallback {};
+    using FallbackPoolStorage =
+        std::conditional_t<HasWorldExecute<T>, EmptyFallback, std::unique_ptr<ThreadPool>>;
+
 public:
     explicit SystemWrapper(T system)
         : system_(std::move(system)) {}
 
     void Execute(World& world) override {
-        system_.Execute(world);
+        if constexpr (HasWorldExecute<T>) {
+            system_.Execute(world);
+        } else {
+            if (!fallback_pool_) {
+                fallback_pool_ = std::make_unique<ThreadPool>(1);
+            }
+            system_.Execute(world, *fallback_pool_);
+        }
+    }
+
+    void ExecuteWithPool(World& world, ThreadPool& pool) override {
+        if constexpr (HasPoolExecute<T>) {
+            system_.Execute(world, pool);
+        } else {
+            (void)pool;
+            system_.Execute(world);
+        }
     }
 
     void GetDependencies(World& world, std::vector<ComponentTypeId>& reads,
@@ -715,6 +764,7 @@ public:
 private:
     T system_;
     RequireForUpdateChecker<SystemRequireForUpdate_t<T>> require_checker_{};
+    FallbackPoolStorage fallback_pool_{};
 };
 
 } // namespace detail
