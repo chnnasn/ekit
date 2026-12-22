@@ -562,6 +562,68 @@ public:
             }
         }
 
+        // 6. Dense column pointer table consistency (when World exposes DenseColumnPtrs()).
+        if constexpr (requires(const WorldT& w) {
+            { w.DenseColumnPtrs() } -> std::convertible_to<const std::vector<std::vector<std::byte*>>&>;
+        }) {
+            const auto& dense_ptrs = world.DenseColumnPtrs();
+            for (std::size_t aid = 0; aid < archetypes.size(); ++aid) {
+                if (!archetypes[aid]) continue;
+                const Archetype& a = *archetypes[aid];
+                for (std::size_t k = 0; k < a.types.size(); ++k) {
+                    const ComponentTypeId cid = a.types[k];
+                    if (world.IsTagId(cid)) continue;
+                    if (static_cast<std::size_t>(cid) >= dense_ptrs.size() ||
+                        aid >= dense_ptrs[cid].size()) {
+                        report.AddIssue("archetype",
+                                        "dense_column_ptrs_ missing entry for dense component id " +
+                                            std::to_string(cid) + " in archetype " +
+                                            std::to_string(aid) + ".");
+                    } else if (k < a.columns.size() && dense_ptrs[cid][aid] != a.columns[k].Data()) {
+                        report.AddIssue("archetype",
+                                        "dense_column_ptrs_ pointer mismatch for dense component id " +
+                                            std::to_string(cid) + " in archetype " +
+                                            std::to_string(aid) + ".");
+                    }
+                }
+            }
+            for (std::size_t cid = 0; cid < dense_ptrs.size(); ++cid) {
+                const auto typed_cid = static_cast<ComponentTypeId>(cid);
+                const bool is_dense = world.IsDenseLayoutId(typed_cid) && !world.IsTagId(typed_cid);
+                const auto& row = dense_ptrs[cid];
+                if (!is_dense) {
+                    if (!row.empty()) {
+                        report.AddIssue("archetype",
+                                        "dense_column_ptrs_[" + std::to_string(cid) +
+                                            "] is non-empty for a non-dense component id.");
+                    }
+                    continue;
+                }
+                if (row.size() != archetypes.size()) {
+                    report.AddIssue("archetype",
+                                    "dense_column_ptrs_[" + std::to_string(cid) + "] length (" +
+                                        std::to_string(row.size()) + ") != archetypes.size() (" +
+                                        std::to_string(archetypes.size()) + ").");
+                    continue;
+                }
+                for (std::size_t aid = 0; aid < archetypes.size(); ++aid) {
+                    if (!archetypes[aid]) continue;
+                    const std::ptrdiff_t col = archetypes[aid]->ColumnIndex(typed_cid);
+                    if (col >= 0 && static_cast<std::size_t>(col) >= archetypes[aid]->columns.size()) {
+                        continue;
+                    }
+                    const std::byte* expected =
+                        (col >= 0) ? archetypes[aid]->columns[static_cast<std::size_t>(col)].Data()
+                                   : nullptr;
+                    if (row[aid] != expected) {
+                        report.AddIssue("archetype",
+                                        "dense_column_ptrs_[" + std::to_string(cid) + "][" +
+                                            std::to_string(aid) + "] disagrees with archetype column.");
+                    }
+                }
+            }
+        }
+
         return report;
     }
 
@@ -733,6 +795,13 @@ public:
                                     std::string("Typed sparse storage '") +
                                         ComponentNameOf<Raw>() +
                                         "' TryGet returned null for present entity.",
+                                    live);
+                }
+                if (typed_storage != nullptr && live.IsValid() && typed_storage->TryGet(live) == nullptr) {
+                    report.AddIssue("storage",
+                                    std::string("Typed sparse storage '") +
+                                        ComponentNameOf<Raw>() +
+                                        "' generation-verified TryGet(Entity) returned null for live entity.",
                                     live);
                 }
                 if (enable_bits && !enable_bits->Test(idx)) {

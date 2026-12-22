@@ -85,11 +85,14 @@ namespace detail {
 
 // Process-global id slot of a component type. Component ids are shared by all
 // worlds so that ComponentTypeIdOf<T>() is globally consistent. Backed by an
-// atomic so independent Worlds can register the same component concurrently.
+// atomic inline variable template (C++17) so hot paths do a single plain load
+// with zero MSVC magic-static TLS guard overhead.
 template<typename T>
-std::atomic<ComponentTypeId>& ComponentTypeIdSlot() {
-    static std::atomic<ComponentTypeId> id{kInvalidComponentTypeId};
-    return id;
+inline std::atomic<ComponentTypeId> component_type_id_slot{kInvalidComponentTypeId};
+
+template<typename T>
+inline std::atomic<ComponentTypeId>& ComponentTypeIdSlot() noexcept {
+    return component_type_id_slot<T>;
 }
 
 } // namespace detail
@@ -98,7 +101,7 @@ std::atomic<ComponentTypeId>& ComponentTypeIdSlot() {
 // Atomic and safe to call from any thread; registration is idempotent.
 template<typename T>
 inline ComponentTypeId ComponentTypeIdOf() noexcept {
-    return detail::ComponentTypeIdSlot<std::remove_const_t<T>>().load(std::memory_order_acquire);
+    return detail::component_type_id_slot<std::remove_const_t<T>>.load(std::memory_order_acquire);
 }
 
 // Declares T as an ekit component. Place INSIDE the struct body:
@@ -174,9 +177,11 @@ struct ResourceNameImpl<T, std::void_t<decltype(T::GetResourceName())>> {
 };
 
 template<typename T>
-std::atomic<ResourceTypeId>& ResourceTypeIdSlot() {
-    static std::atomic<ResourceTypeId> id{kInvalidResourceTypeId};
-    return id;
+inline std::atomic<ResourceTypeId> resource_type_id_slot{kInvalidResourceTypeId};
+
+template<typename T>
+inline std::atomic<ResourceTypeId>& ResourceTypeIdSlot() noexcept {
+    return resource_type_id_slot<T>;
 }
 
 } // namespace detail
@@ -188,7 +193,7 @@ constexpr const char* ResourceNameOf() noexcept {
 
 template<typename T>
 inline ResourceTypeId ResourceTypeIdOf() noexcept {
-    return detail::ResourceTypeIdSlot<std::remove_cvref_t<T>>().load(std::memory_order_acquire);
+    return detail::resource_type_id_slot<std::remove_cvref_t<T>>.load(std::memory_order_acquire);
 }
 
 // Type-erased holder for a single World-level Resource instance.
@@ -383,6 +388,25 @@ struct ComponentInfo {
 // Archetype storage
 // ---------------------------------------------------------------------------
 
+namespace detail {
+
+// Fast byte copy specialized for the most common component sizes (4, 8, 16B).
+// Compile-time-constant std::memcpy emits 1-2 register moves instead of a call
+// into an external memcpy routine on runtime-sized archetype column copies.
+inline void CopyBytesFast(std::byte* dst, const std::byte* src, std::size_t size) noexcept {
+    if (size == 8) {
+        std::memcpy(dst, src, 8);
+    } else if (size == 4) {
+        std::memcpy(dst, src, 4);
+    } else if (size == 16) {
+        std::memcpy(dst, src, 16);
+    } else if (size != 0) {
+        std::memcpy(dst, src, size);
+    }
+}
+
+} // namespace detail
+
 // Growable byte buffer with guaranteed alignment. Archetype columns use it
 // instead of std::vector<std::byte> (whose data is only aligned to
 // alignof(std::max_align_t)) so over-aligned components (alignas(32),
@@ -430,10 +454,11 @@ public:
     }
 
     // Grows the buffer with geometric capacity doubling so per-row appends
-    // stay amortized O(1). New bytes are zero-initialized by Resize.
-    void Reserve(std::size_t capacity) {
+    // stay amortized O(1). Returns true iff the underlying data_ pointer
+    // reallocated.
+    bool Reserve(std::size_t capacity) {
         if (capacity <= capacity_) {
-            return;
+            return false;
         }
         std::size_t next = (capacity_ == 0) ? capacity : capacity_;
         while (next < capacity) {
@@ -445,14 +470,22 @@ public:
             next = doubled;
         }
         Reallocate(next);
+        return true;
     }
 
-    void Resize(std::size_t size) {
-        Reserve(size);
+    bool Resize(std::size_t size) {
+        const bool changed = Reserve(size);
         if (size > size_) {
             std::memset(data_ + size_, 0, size - size_);
         }
         size_ = size;
+        return changed;
+    }
+
+    // Advances size_ without zero-initializing the new bytes. Caller MUST have
+    // reserved capacity >= size_ + delta and MUST overwrite the new range.
+    void GrowUninitialized(std::size_t delta) noexcept {
+        size_ += delta;
     }
 
     void Shrink(std::size_t bytes) noexcept {
@@ -463,12 +496,20 @@ public:
         size_ = 0;
     }
 
-    void TrimExcess() {
+    // Releases or shrinks excess capacity. Returns true iff data_ changed.
+    bool TrimExcess() {
         if (size_ == 0) {
-            Release();
-        } else if (capacity_ > size_) {
-            Reallocate(size_);
+            if (data_ != nullptr) {
+                Release();
+                return true;
+            }
+            return false;
         }
+        if (capacity_ > size_) {
+            Reallocate(size_);
+            return true;
+        }
+        return false;
     }
 
 private:
@@ -606,10 +647,22 @@ public:
     // Reserve column bytes first, then let push_back grow the entity vector
     // geometrically. All potentially throwing allocations precede column resize.
     // Zero-size Tag columns (sizes[k] == 0) allocate no bytes.
-    void PushRow(EntityId entity) {
+    // Returns true iff any column data pointer reallocated.
+    bool PushRow(EntityId entity) {
+        if (columns.empty()) {
+            entities.push_back(entity);
+            return false;
+        }
+        bool data_changed = false;
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            if (sizes[k] != 0) {
-                columns[k].Reserve(columns[k].Size() + sizes[k]);
+            const std::size_t sz = sizes[k];
+            if (sz != 0) {
+                const std::size_t needed = columns[k].Size() + sz;
+                if (needed > columns[k].Capacity()) [[unlikely]] {
+                    if (columns[k].Reserve(needed)) {
+                        data_changed = true;
+                    }
+                }
             }
         }
         entities.push_back(entity);
@@ -618,40 +671,79 @@ public:
                 columns[k].Resize(columns[k].Size() + sizes[k]);
             }
         }
+        return data_changed;
+    }
+
+    // Appends an uninitialized row (zero std::memset; caller must initialize
+    // every non-zero column immediately afterwards). Strong exception safety:
+    // all potentially throwing reserves and entities.push_back happen before
+    // GrowUninitialized. Returns true iff any column data pointer reallocated.
+    bool PushRowUninitialized(EntityId entity) {
+        if (columns.empty()) {
+            entities.push_back(entity);
+            return false;
+        }
+        bool data_changed = false;
+        for (std::size_t k = 0; k < columns.size(); ++k) {
+            const std::size_t sz = sizes[k];
+            if (sz != 0) {
+                const std::size_t needed = columns[k].Size() + sz;
+                if (needed > columns[k].Capacity()) [[unlikely]] {
+                    if (columns[k].Reserve(needed)) {
+                        data_changed = true;
+                    }
+                }
+            }
+        }
+        entities.push_back(entity);
+        for (std::size_t k = 0; k < columns.size(); ++k) {
+            if (sizes[k] != 0) {
+                columns[k].GrowUninitialized(sizes[k]);
+            }
+        }
+        return data_changed;
     }
 
     // Appends multiple zero-initialized rows in one reservation pass.
-    void PushRows(std::span<const EntityId> new_entities) {
+    // Returns true iff any column data pointer reallocated.
+    bool PushRows(std::span<const EntityId> new_entities) {
         if (new_entities.empty()) {
-            return;
+            return false;
         }
         const std::size_t next_rows = entities.size() + new_entities.size();
-        Reserve(next_rows);
+        const bool data_changed = Reserve(next_rows);
         entities.insert(entities.end(), new_entities.begin(), new_entities.end());
         for (std::size_t k = 0; k < columns.size(); ++k) {
             if (sizes[k] != 0) {
                 columns[k].Resize(next_rows * sizes[k]);
             }
         }
+        return data_changed;
     }
 
-    void Reserve(std::size_t capacity) {
+    // Returns true iff any column data pointer reallocated.
+    bool Reserve(std::size_t capacity) {
         entities.reserve(capacity);
+        bool data_changed = false;
         for (std::size_t k = 0; k < columns.size(); ++k) {
             if (sizes[k] == 0) continue;
             if (capacity > AlignedBytes::MaxSize() / sizes[k]) {
                 throw EkitException("ekit: archetype capacity is too large.");
             }
-            columns[k].Reserve(capacity * sizes[k]);
+            if (columns[k].Reserve(capacity * sizes[k])) {
+                data_changed = true;
+            }
         }
+        return data_changed;
     }
 
     // Copies row `from` into row `to` byte-wise. Both rows must exist.
     void CopyRow(std::size_t from, std::size_t to) {
         for (std::size_t k = 0; k < columns.size(); ++k) {
-            if (sizes[k] == 0) continue;
-            std::memcpy(columns[k].Data() + to * sizes[k],
-                        columns[k].Data() + from * sizes[k], sizes[k]);
+            const std::size_t sz = sizes[k];
+            if (sz == 0) continue;
+            std::byte* base = columns[k].Data();
+            detail::CopyBytesFast(base + to * sz, base + from * sz, sz);
         }
     }
 
@@ -684,11 +776,16 @@ public:
         }
     }
 
-    void TrimExcess() {
+    // Returns true iff any column data pointer changed (reallocated or released).
+    bool TrimExcess() {
         entities.shrink_to_fit();
+        bool data_changed = false;
         for (auto& col : columns) {
-            col.TrimExcess();
+            if (col.TrimExcess()) {
+                data_changed = true;
+            }
         }
+        return data_changed;
     }
 };
 
@@ -721,6 +818,8 @@ namespace detail {
 template<typename T>
 class PagedComponents {
     static constexpr std::size_t PageSize = std::bit_floor((std::max)(std::size_t{1}, std::size_t{4096} / sizeof(T)));
+    static constexpr unsigned PageShift = static_cast<unsigned>(std::countr_zero(PageSize));
+    static constexpr std::size_t PageMask = PageSize - 1;
     struct PageDeleter {
         void operator()(T* page) const noexcept { std::allocator<T>{}.deallocate(page, PageSize); }
     };
@@ -757,18 +856,18 @@ public:
     std::size_t MemoryBytes() const {
         return pages_.size() * PageSize * sizeof(T) + pages_.capacity() * sizeof(Page);
     }
-    T& At(std::size_t index) { return pages_[index / PageSize].get()[index % PageSize]; }
-    const T& At(std::size_t index) const { return pages_[index / PageSize].get()[index % PageSize]; }
+    T& At(std::size_t index) noexcept { return pages_[index >> PageShift].get()[index & PageMask]; }
+    const T& At(std::size_t index) const noexcept { return pages_[index >> PageShift].get()[index & PageMask]; }
 
     void Reserve(std::size_t capacity) {
-        const auto count = capacity / PageSize + (capacity % PageSize != 0);
+        const auto count = (capacity >> PageShift) + ((capacity & PageMask) != 0);
         pages_.reserve(count);
         while (pages_.size() < count) AddPage();
     }
     template<typename... Args>
     T& EmplaceBack(Args&&... args) {
-        if (size_ / PageSize == pages_.size()) AddPage();
-        T* slot = pages_[size_ / PageSize].get() + size_ % PageSize;
+        if ((size_ >> PageShift) == pages_.size()) AddPage();
+        T* slot = pages_[size_ >> PageShift].get() + (size_ & PageMask);
         std::construct_at(slot, std::forward<Args>(args)...);
         ++size_;
         return *slot;
@@ -786,7 +885,7 @@ public:
         pages_.clear();
     }
     void TrimExcess() {
-        const std::size_t needed = size_ / PageSize + (size_ % PageSize != 0);
+        const std::size_t needed = (size_ >> PageShift) + ((size_ & PageMask) != 0);
         if (pages_.size() > needed) {
             pages_.resize(needed);
         }
@@ -831,8 +930,8 @@ public:
     std::size_t MemoryBytes() const {
         return slots_.MemoryBytes() + order_.capacity() * sizeof(std::uint32_t);
     }
-    T& At(std::size_t row) { return *slots_.At(order_[row]); }
-    const T& At(std::size_t row) const { return *slots_.At(order_[row]); }
+    T& At(std::size_t row) noexcept { return *slots_.At(order_[row]); }
+    const T& At(std::size_t row) const noexcept { return *slots_.At(order_[row]); }
 
     void Reserve(std::size_t capacity) {
         order_.reserve(capacity);
@@ -840,7 +939,7 @@ public:
     }
 
     template<typename... Args>
-    void EmplaceBack(Args&&... args) {
+    T& EmplaceBack(Args&&... args) {
         if (size_ == order_.size()) {
             order_.push_back(static_cast<std::uint32_t>(size_));
             try {
@@ -850,8 +949,9 @@ public:
                 throw;
             }
         }
-        slots_.At(order_[size_]).emplace(std::forward<Args>(args)...);
+        T& ref = slots_.At(order_[size_]).emplace(std::forward<Args>(args)...);
         ++size_;
+        return ref;
     }
 
     void PopBack() { slots_.At(order_[--size_]).reset(); }
@@ -966,22 +1066,63 @@ public:
         return components_.Size();
     }
 
-    bool Contains(EntityId index) const {
+    bool Contains(EntityId index) const override {
         return index < sparse_.size() && sparse_[index] != 0;
     }
 
+    // Generation-verified single-load membership test (bypasses World::records_).
+    bool Contains(Entity e) const noexcept {
+        const EntityId idx = e.GetIndex();
+        if (idx >= sparse_.size()) return false;
+        const std::uint64_t entry = sparse_[idx];
+        return entry != 0 && static_cast<EntityGeneration>(entry >> 32) == e.GetGeneration();
+    }
+
     T* TryGet(EntityId index) {
-        if (!Contains(index)) {
+        if (index >= sparse_.size()) {
             return nullptr;
         }
-        return &components_.At(static_cast<std::size_t>(sparse_[index]) - 1);
+        const std::uint64_t entry = sparse_[index];
+        if (entry == 0) {
+            return nullptr;
+        }
+        return &components_.At(static_cast<std::size_t>(static_cast<std::uint32_t>(entry) - 1));
     }
 
     const T* TryGet(EntityId index) const {
-        if (!Contains(index)) {
+        if (index >= sparse_.size()) {
             return nullptr;
         }
-        return &components_.At(static_cast<std::size_t>(sparse_[index]) - 1);
+        const std::uint64_t entry = sparse_[index];
+        if (entry == 0) {
+            return nullptr;
+        }
+        return &components_.At(static_cast<std::size_t>(static_cast<std::uint32_t>(entry) - 1));
+    }
+
+    // Generation-verified single-load sparse lookup (bypasses World::records_).
+    T* TryGet(Entity e) noexcept {
+        const EntityId idx = e.GetIndex();
+        if (idx >= sparse_.size()) {
+            return nullptr;
+        }
+        const std::uint64_t entry = sparse_[idx];
+        if (entry == 0 || static_cast<EntityGeneration>(entry >> 32) != e.GetGeneration()) {
+            return nullptr;
+        }
+        return &components_.At(static_cast<std::size_t>(static_cast<std::uint32_t>(entry) - 1));
+    }
+
+    const T* TryGet(Entity e) const noexcept {
+        const EntityId idx = e.GetIndex();
+        if (idx >= sparse_.size()) {
+            return nullptr;
+        }
+        const std::uint64_t entry = sparse_[idx];
+        if (entry == 0 || static_cast<EntityGeneration>(entry >> 32) != e.GetGeneration()) {
+            return nullptr;
+        }
+        return &components_.At(static_cast<std::size_t>(static_cast<std::uint32_t>(entry) - 1));
     }
 
     T& Get(EntityId index) {
@@ -1001,33 +1142,28 @@ public:
     }
 
     template<typename... Args>
+    T& Emplace(Entity e, Args&&... args) {
+        return EmplaceImpl(e.GetIndex(), e.GetGeneration(), std::forward<Args>(args)...);
+    }
+
+    template<typename... Args>
     T& Emplace(EntityId index, Args&&... args) {
-        EnsureSparse(index);
-        if (sparse_[index] != 0) {
-            throw EkitException("ekit: sparse component already present on this entity.");
-        }
-        const std::size_t dense_index = components_.Size();
-        components_.EmplaceBack(std::forward<Args>(args)...);
-        try {
-            entities_.push_back(index);
-        } catch (...) {
-            components_.PopBack();
-            throw;
-        }
-        sparse_[index] = static_cast<std::uint32_t>(dense_index) + 1;
-        return components_.At(dense_index);
+        return EmplaceImpl(index, 0, std::forward<Args>(args)...);
     }
 
     bool TryRemove(EntityId index) override {
         if (!Contains(index)) {
             return false;
         }
-        const std::size_t dense_index = static_cast<std::size_t>(sparse_[index]) - 1;
+        const std::size_t dense_index =
+            static_cast<std::size_t>(static_cast<std::uint32_t>(sparse_[index]) - 1);
         const std::size_t last = components_.Size() - 1;
         components_.Erase(dense_index);
         if (dense_index != last) {
-            entities_[dense_index] = entities_[last];
-            sparse_[entities_[dense_index]] = static_cast<std::uint32_t>(dense_index) + 1;
+            const EntityId moved = entities_[last];
+            entities_[dense_index] = moved;
+            sparse_[moved] = (sparse_[moved] & 0xFFFFFFFF00000000ULL) |
+                             (static_cast<std::uint64_t>(dense_index) + 1);
         }
         entities_.pop_back();
         sparse_[index] = 0;
@@ -1073,7 +1209,7 @@ public:
     std::size_t MemoryBytes() const override {
         return components_.MemoryBytes() +
                entities_.capacity() * sizeof(EntityId) +
-               sparse_.capacity() * sizeof(std::uint32_t);
+               sparse_.capacity() * sizeof(std::uint64_t);
     }
 
     EntityId EntityAt(std::size_t dense_index) const {
@@ -1106,16 +1242,36 @@ public:
     }
 
 private:
-    void EnsureSparse(EntityId index) {
-        if (static_cast<std::size_t>(index) >= sparse_.size()) {
-            sparse_.resize(static_cast<std::size_t>(index) + 1, 0);
+    template<typename... Args>
+    T& EmplaceImpl(EntityId index, EntityGeneration generation, Args&&... args) {
+        const std::size_t idx = static_cast<std::size_t>(index);
+        if (idx < sparse_.size()) {
+            if (sparse_[idx] != 0) {
+                throw EkitException("ekit: sparse component already present on this entity.");
+            }
+        } else if (idx == sparse_.size()) {
+            sparse_.push_back(0);
+        } else {
+            sparse_.resize(idx + 1, 0);
         }
+        const std::size_t dense_index = components_.Size();
+        T& ref = components_.EmplaceBack(std::forward<Args>(args)...);
+        try {
+            entities_.push_back(index);
+        } catch (...) {
+            components_.PopBack();
+            throw;
+        }
+        sparse_[idx] = (static_cast<std::uint64_t>(generation) << 32) |
+                       (static_cast<std::uint64_t>(dense_index) + 1);
+        return ref;
     }
 
     std::conditional_t<StableSparse<T>::value, detail::StablePagedComponents<T>,
                        detail::PagedComponents<T>> components_;
     std::vector<EntityId> entities_;
-    std::vector<std::uint32_t> sparse_;
+    // Packed as (generation << 32) | (dense_index + 1); 0 when absent.
+    std::vector<std::uint64_t> sparse_;
 };
 
 } // namespace ekit
