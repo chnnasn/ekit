@@ -10,14 +10,26 @@ Production **v1.0.0** release unifying the v0.1–v0.8 ECS architecture into a c
 
 ### Added
 
+- **Cached Random Component Lookup & Hybrid Scheduler Parallelism**:
+  - `World::GetComponentLookup<T>()` (`ekit::ComponentLookup<T>`, mutable & `const` overloads) caching per-type storage pointers with full 32-bit generation safety (`Get`, `TryGet`, `Has`, `IsValid`).
+  - Optional `Execute(World&, ThreadPool&)` system signature (`ekit::HasPoolExecute<S>`, `ISystem::ExecuteWithPool`, `Scheduler::GetThreadPool()`) enabling zero-oversubscription hybrid system + data parallelism on the scheduler's shared `ThreadPool`.
 - **World & Engine Ergonomics**:
   - `World::ClearName(Entity)` to remove an entity's registered name cleanly without destroying the entity.
 - **CMake Packaging & Build Options**:
   - Full `find_package(ekit CONFIG REQUIRED)` package config and install support (`ekitConfig.cmake`, `ekitConfigVersion.cmake`, `ekitTargets.cmake`, exported `ekit::ekit` target).
   - CMake configuration options: `EKIT_INSTALL`, `EKIT_ENABLE_ASSERTS` (`AUTO`/`ON`/`OFF`), `EKIT_ENABLE_PROFILING`, `EKIT_ENABLE_VALIDATION`, and `EKIT_ENABLE_SANITIZERS`.
 - **Verification & CI**:
-  - End-to-end engine integration test suite (`tests/v09_engine_integration.cpp`), multi-TU ODR verification (`ekit_multi_tu_tests`), and compile-fail diagnostic tests verifying readable `static_assert` messages.
+  - End-to-end engine integration test suite (`tests/v09_engine_integration.cpp`), hot-path & hybrid scheduler suites (`tests/v10_perf_features.cpp`, `tests/v10_scheduler_hybrid.cpp`), multi-TU ODR verification (`ekit_multi_tu_tests`), and compile-fail diagnostic tests verifying readable `static_assert` messages.
   - Cross-platform GitHub Actions CI matrix covering Windows (MSVC Debug/Release, clang-cl Release), Linux (GCC Debug, GCC/Clang Release with ASan+UBSan), and macOS (AppleClang Release).
+
+### Changed (Performance)
+
+- **Random Access & Entity Metadata**:
+  - Consolidated per-entity metadata into a single 16-byte `EntityRecord`, added a flat direct `dense_column_ptrs_` table for dense random access, packed 32-bit entity generations directly into `ComponentStorage<T>::sparse_` (bypassing `records_` on sparse `Get`/`TryGet`/`Has`), and replaced function-local static type-ID slots with C++17 `inline` variable templates.
+- **Entity Creation & Dense Structural Moves**:
+  - Streamlined scalar `World::Create()` and added `Archetype::PushRowUninitialized()` + inline 4/8/16-byte `CopyBytesFast` in dense archetype transitions (`AddDense`/`RemoveDense`/`AddRange`/`RemoveRange`), eliminating redundant zero-fills and runtime `memcpy` calls.
+- **Scheduler Dispatch & Load Balancing**:
+  - Added LPT (longest-processing-time first) ready-queue prioritization via cache-line-isolated EMA timing slots and zero-allocation parallel `RunState` reuse synchronized via an explicit release/acquire task counter.
 
 ## [0.8.0] - 2026-12-21
 

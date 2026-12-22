@@ -171,9 +171,20 @@ world.Query<Position, Velocity>()
 并发系统应各自创建查询对象。不同查询共享 World 的查询计划，每个对象维护自己的绑定和谓词。
 通过 const World 查询时，组件引用和可选组件指针均为只读。
 
-### 调度器分组、生命周期与外部执行器（v0.4.0）
+### 可缓存的随机访问（`ComponentLookup<T>`）
 
-通过显式阶段分组（`InitializationGroup`、`SimulationGroup`、`LateUpdateGroup`、`PresentationGroup`、`CleanupGroup` 或自定义标签结构体）组织系统，使用 `UpdateBefore` / `UpdateAfter` 约束细粒度顺序、用 `RequireForUpdate` 跳过空更新、挂载可选的 `OnCreate` / `OnStart` / `OnStop` / `OnDestroy` 钩子（`Initialize` / `Stop` / `Shutdown`），并接入外部 `ThreadPool` 或 `ITaskExecutor`：
+在高频随机读取循环（如空间网格邻域查找、脚本/渲染组件随机访问）中，可提前缓存组件查找器，同时保留完整的 32 位代际安全校验：
+
+```cpp
+auto positions = world.GetComponentLookup<Position>();       // 可变（或 <const Position>）
+if (auto* p = positions.TryGet(entity)) { p->x += 1.f; }
+Position& ref = positions.Get(entity);
+bool has      = positions.Has(entity);
+```
+
+### 调度器分组、混合并行、生命周期与外部执行器（v0.4.0–v1.0.0）
+
+通过显式阶段分组（`InitializationGroup`、`SimulationGroup`、`LateUpdateGroup`、`PresentationGroup`、`CleanupGroup` 或自定义标签结构体）组织系统，使用 `UpdateBefore` / `UpdateAfter` 约束细粒度顺序、用 `RequireForUpdate` 跳过空更新、挂载可选的 `OnCreate` / `OnStart` / `OnStop` / `OnDestroy` 钩子（`Initialize` / `Stop` / `Shutdown`）、实现可选的 `Execute(World&, ThreadPool&)` 在调度器共享线程池上进行系统级+数据级混合并行（内置 LPT 负载均衡与零分配稳态派发），并接入外部 `ThreadPool` 或 `ITaskExecutor`：
 
 ```cpp
 struct PhysicsSystem {

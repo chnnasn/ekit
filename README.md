@@ -190,9 +190,20 @@ Each concurrent caller should build its own query object. Queries share World-le
 but each query maintains its own bindings and predicate. A const World supplies read-only
 component references and optional pointers.
 
-### Scheduler groups, lifecycle & external executors (v0.4.0)
+### Cached random access (`ComponentLookup<T>`)
 
-Organize systems into explicit execution phases (`InitializationGroup`, `SimulationGroup`, `LateUpdateGroup`, `PresentationGroup`, `CleanupGroup`, or custom tag structs), constrain fine-grained order with `UpdateBefore` / `UpdateAfter`, skip empty updates with `RequireForUpdate`, attach optional `OnCreate` / `OnStart` / `OnStop` / `OnDestroy` hooks (`Initialize`, `Stop`, `Shutdown`), and bind an external `ThreadPool` or `ITaskExecutor`:
+For hot random-access loops (such as spatial neighbor queries or script/renderer entity lookups), cache the component lookup once per pass while keeping full 32-bit generation safety:
+
+```cpp
+auto positions = world.GetComponentLookup<Position>();       // mutable (or <const Position>)
+if (auto* p = positions.TryGet(entity)) { p->x += 1.f; }
+Position& ref = positions.Get(entity);
+bool has      = positions.Has(entity);
+```
+
+### Scheduler groups, hybrid parallelism, lifecycle & external executors (v0.4.0–v1.0.0)
+
+Organize systems into explicit execution phases (`InitializationGroup`, `SimulationGroup`, `LateUpdateGroup`, `PresentationGroup`, `CleanupGroup`, or custom tag structs), constrain fine-grained order with `UpdateBefore` / `UpdateAfter`, skip empty updates with `RequireForUpdate`, attach optional `OnCreate` / `OnStart` / `OnStop` / `OnDestroy` hooks (`Initialize`, `Stop`, `Shutdown`), implement optional `Execute(World&, ThreadPool&)` for zero-oversubscription hybrid system + data parallelism (with LPT load balancing and zero-allocation steady-state dispatch), and bind an external `ThreadPool` or `ITaskExecutor`:
 
 ```cpp
 struct PhysicsSystem {
