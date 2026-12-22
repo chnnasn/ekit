@@ -57,9 +57,11 @@ TEST(create_rolls_back_every_failed_allocation) {
 
 struct Producer {
     using Writes = ekit::TypeList<Value>;
-    bool& inject;
+    int& fail_after;
     void Execute(ekit::World&) {
-        if (inject) allocations_before_failure = 0;
+        if (fail_after >= 0) {
+            allocations_before_failure = fail_after;
+        }
     }
 };
 struct Consumer {
@@ -71,43 +73,58 @@ struct Consumer {
 TEST(scheduler_drains_successful_submissions_before_returning) {
     ekit::World world;
     world.RegisterComponent<Value>();
-    bool inject = false;
-    std::atomic<int> visits{0};
-    ekit::Scheduler scheduler(2);
-    scheduler.AddSystem(Producer{inject});
-    // Queue growth during successor dispatch will allocate even on libraries
-    // that can store a submitted lambda inline.
-    for (int i = 0; i < 256; ++i) scheduler.AddSystem(Consumer{visits});
-    scheduler.Run(world);
-    inject = true;
-    CHECK_THROWS_AS(scheduler.Run(world), std::bad_alloc);
-    inject = false;
-    visits.store(0);
-    scheduler.Run(world);
-    CHECK(visits == 256);
+    // Use a cold Scheduler (graph initialized, RunState/ready/ThreadPool fresh)
+    // so successor dispatch deterministically forces allocations even with
+    // steady-state RunState reuse and small-buffer std::function.
+    for (int target_fail : {0, 2}) {
+        int fail_after = target_fail;
+        std::atomic<int> visits{0};
+        ekit::Scheduler scheduler(2);
+        scheduler.AddSystem(Producer{fail_after});
+        for (int i = 0; i < 256; ++i) scheduler.AddSystem(Consumer{visits});
+        scheduler.Initialize(world);
+        CHECK_THROWS_AS(scheduler.Run(world), std::bad_alloc);
+        fail_after = -1;
+        visits.store(0);
+        scheduler.Run(world);
+        CHECK(visits == 256);
+    }
 }
 
 TEST(scheduler_recovers_from_caller_allocation_failure) {
     ekit::World world;
     world.RegisterComponent<Value>();
-    ekit::Scheduler scheduler(2);
-    std::atomic<int> visits{0};
-    for (int i = 0; i < 32; ++i) scheduler.AddSystem(Consumer{visits});
-    scheduler.Run(world); // warm the graph and pool
+    ekit::ThreadPool pool(2);
     int failures = 0;
-    for (int i = 0; i < 16; ++i) {
-        allocations_before_failure = i;
+    bool reached_success = false;
+    // Steady-state Scheduler::Run reuses RunState, ready, and scratch buffers
+    // with zero allocations after warmup. Use a fresh Scheduler per fault point
+    // (graph initialized, RunState/ready/indegree buffers cold) to test every
+    // caller-side allocation failure, rollback, draining, and recovery path.
+    for (int fail_after = 0; fail_after < 128; ++fail_after) {
+        ekit::Scheduler scheduler(pool);
+        std::atomic<int> visits{0};
+        for (int i = 0; i < 32; ++i) scheduler.AddSystem(Consumer{visits});
+        scheduler.Initialize(world);
+        allocations_before_failure = fail_after;
+        bool failed = false;
         try {
             scheduler.Run(world);
         } catch (const std::bad_alloc&) {
             ++failures;
+            failed = true;
         }
         allocations_before_failure = -1;
         visits.store(0);
         scheduler.Run(world);
         CHECK(visits == 32);
+        if (!failed) {
+            reached_success = true;
+            break;
+        }
     }
     CHECK(failures > 0);
+    CHECK(reached_success);
 }
 
 TEST(create_many_rolls_back_on_allocation_failure) {

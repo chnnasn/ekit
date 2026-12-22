@@ -108,7 +108,8 @@ if (EKIT_BUILD_TESTS)
                    tests/review_regressions.cpp tests/scene_integration.cpp
                    tests/v02_features.cpp tests/randomized_consistency.cpp tests/v03_features.cpp
                    tests/v04_features.cpp tests/v05_chunk_memory.cpp tests/v06_features.cpp
-                   tests/v07_features.cpp tests/v08_diagnostics.cpp tests/v09_engine_integration.cpp)
+                   tests/v07_features.cpp tests/v08_diagnostics.cpp tests/v09_engine_integration.cpp
+                   tests/v10_perf_features.cpp tests/v10_scheduler_hybrid.cpp)
     target_link_libraries(ekit_tests PRIVATE ekit)
     if (MSVC)
         target_compile_options(ekit_tests PRIVATE /bigobj)
