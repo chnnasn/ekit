@@ -3018,18 +3018,24 @@ private:
             signals.sinks[id] = &sink;
         }
         const auto event_id = signals.sinks[id]->id;
-        const auto [index, generation] = bus_->Subscribe(event_id,
-            [this, fn = std::forward<F>(handler)](const void* data) mutable {
-                const auto e = *static_cast<const Entity*>(data);
-                if constexpr (std::is_invocable_v<Handler&, World&, Entity>) {
-                    std::invoke(fn, *this, e);
-                } else if constexpr (std::is_invocable_v<Handler&, Entity>) {
-                    std::invoke(fn, e);
-                } else {
-                    static_assert(detail::AlwaysFalse<Handler>::value,
-                                  "ekit: lifecycle handlers must accept (World&, Entity) or (Entity).");
-                }
-            });
+        static_assert(std::is_invocable_v<Handler&, World&, Entity> ||
+                          std::is_invocable_v<Handler&, Entity>,
+                      "ekit: lifecycle handlers must accept (World&, Entity) or (Entity).");
+        const auto [index, generation] = [&]() {
+            if constexpr (std::is_invocable_v<Handler&, World&, Entity>) {
+                return bus_->Subscribe(event_id,
+                    [this, fn = std::forward<F>(handler)](const void* data) mutable {
+                        const auto e = *static_cast<const Entity*>(data);
+                        std::invoke(fn, *this, e);
+                    });
+            } else {
+                return bus_->Subscribe(event_id,
+                    [fn = std::forward<F>(handler)](const void* data) mutable {
+                        const auto e = *static_cast<const Entity*>(data);
+                        std::invoke(fn, e);
+                    });
+            }
+        }();
         signals.any_connected = true;
         if (&signals == &construct_signals_) has_construct_signals_ = true;
         else if (&signals == &update_signals_) has_update_signals_ = true;

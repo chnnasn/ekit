@@ -42,8 +42,10 @@ struct ManualComponent {
     float value = 0.f;
     static constexpr const char* GetComponentName() noexcept { return "ManualComponent"; }
 };
+namespace ekit {
 template<>
-struct ::ekit::IsComponent<ManualComponent> : std::true_type {};
+struct IsComponent<ManualComponent> : std::true_type {};
+} // namespace ekit
 
 struct HitEvent {
     int damage = 0;

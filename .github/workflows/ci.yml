@@ -76,6 +76,57 @@ jobs:
         if: runner.os == 'Windows'
         uses: ilammy/msvc-dev-cmd@v1
 
+      - name: Ensure compatible clang-cl (Windows)
+        if: matrix.compiler == 'clang-cl'
+        shell: pwsh
+        run: |
+          $probeDir = Join-Path $env:RUNNER_TEMP "clang_cl_probe"
+          New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
+          $probeSrc = Join-Path $probeDir "probe.cpp"
+          "#include <cstdio>`nint main() { return 0; }`n" | Set-Content -Path $probeSrc -Encoding ASCII
+
+          function Test-ClangCl([string]$ExePath) {
+            if (-not (Test-Path $ExePath)) { return $false }
+            Write-Host "Probing $ExePath"
+            & $ExePath --version
+            & $ExePath /nologo /std:c++20 /EHsc /Zs $probeSrc
+            return ($LASTEXITCODE -eq 0)
+          }
+
+          $candidates = @()
+          if ($env:llvmX64) {
+            $candidates += $env:llvmX64
+          }
+          $defaultCmd = Get-Command clang-cl -ErrorAction SilentlyContinue
+          if ($defaultCmd) {
+            $defaultDir = Split-Path -Parent $defaultCmd.Source
+            if ($candidates -notcontains $defaultDir) {
+              $candidates += $defaultDir
+            }
+          }
+
+          foreach ($dir in $candidates) {
+            if (Test-ClangCl (Join-Path $dir "clang-cl.exe")) {
+              Write-Host "Selected compatible clang-cl from: $dir"
+              $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+              exit 0
+            }
+          }
+
+          Write-Host "Pre-installed clang-cl is incompatible with active MSVC STL; upgrading LLVM via Chocolatey..."
+          choco upgrade llvm -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            choco install llvm --force -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+          $chocoLlvmBin = "C:\Program Files\LLVM\bin"
+          if (-not (Test-ClangCl (Join-Path $chocoLlvmBin "clang-cl.exe"))) {
+            Write-Error "clang-cl at $chocoLlvmBin is still incompatible with active MSVC STL."
+            exit 1
+          }
+          $chocoLlvmBin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
       - name: Configure (Windows MSVC)
         if: matrix.compiler == 'msvc'
         shell: pwsh
@@ -91,7 +142,6 @@ jobs:
         shell: pwsh
         run: |
           cmake -S . -B build -G Ninja `
-            -DCMAKE_C_COMPILER=clang-cl `
             -DCMAKE_CXX_COMPILER=clang-cl `
             -DCMAKE_BUILD_TYPE=${{ matrix.build_type }} `
             -DEKIT_BUILD_TESTS=ON `
